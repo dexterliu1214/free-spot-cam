@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+<title>FreeSpotCam 登入</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px;
+       font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+       background:radial-gradient(circle at 30% 20%,#1b2838,#0b1017 70%);color:#f1f5f9}
+  .card{width:100%;max-width:360px;background:rgba(22,30,44,.86);backdrop-filter:blur(16px);
+        border:1px solid rgba(148,163,184,.2);border-radius:18px;padding:26px 22px;
+        box-shadow:0 20px 50px rgba(0,0,0,.5)}
+  h1{margin:0 0 6px;font-size:22px;font-weight:700;letter-spacing:.2px}
+  p{margin:0 0 20px;color:#94a3b8;font-size:13px;line-height:1.45}
+  label{display:block;font-size:13px;color:#cbd5e1;margin-bottom:6px;font-weight:600}
+  input{width:100%;padding:12px 14px;border-radius:12px;border:1px solid #334155;
+        background:#0f172a;color:#f8fafc;font-size:16px;outline:none}
+  input:focus{border-color:#38bdf8}
+  button{width:100%;margin-top:16px;padding:13px;border:0;border-radius:12px;
+         background:#0284c7;color:#fff;font-size:16px;font-weight:600;cursor:pointer}
+  button:disabled{opacity:.55;cursor:not-allowed}
+  .msg{margin-top:12px;min-height:18px;font-size:13px;color:#f87171}
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>FreeSpotCam</h1>
+  <p>輸入密碼以觀看即時 WebRTC 畫面與控制攝影機旋轉。</p>
+  <form id="form">
+    <label for="pw">存取密碼</label>
+    <input id="pw" type="password" autocomplete="current-password" placeholder="輸入密碼" required autofocus>
+    <button id="btn" type="submit">登入</button>
+    <div id="msg" class="msg"></div>
+  </form>
+</div>
+<script>
+const form = document.getElementById('form');
+const pw = document.getElementById('pw');
+const btn = document.getElementById('btn');
+const msg = document.getElementById('msg');
+
+form.addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  btn.disabled = true;
+  msg.textContent = '';
+  try {
+    const r = await fetch('/login', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({password: pw.value})
+    });
+    const d = await r.json().catch(() => ({}));
+    if (r.ok && d.ok) {
+      location.replace('/');
+      return;
+    }
+    msg.textContent = d.error || '登入失敗';
+  } catch (e) {
+    msg.textContent = '連線錯誤：' + e.message;
+  } finally {
+    btn.disabled = false;
+  }
+});
+</script>
+</body>
+</html>

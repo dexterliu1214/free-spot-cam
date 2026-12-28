@@ -1,0 +1,490 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+<title>FreeSpotCam 即時影像</title>
+<style>
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%;background:#000;color:#f1f5f9;overflow:hidden;
+            font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+  #stage{position:relative;width:100%;height:100%;display:flex;align-items:center;justify-content:center;background:#000}
+  video{width:100%;height:100%;object-fit:contain;background:#000}
+  .pill{background:rgba(15,23,42,.72);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+        border:1px solid rgba(255,255,255,.16);border-radius:999px;box-shadow:0 8px 24px rgba(0,0,0,.45)}
+  #topLeft{position:absolute;top:max(12px,env(safe-area-inset-top));left:max(12px,env(safe-area-inset-left));
+           display:flex;align-items:center;gap:8px;padding:7px 14px;font-size:13px;font-weight:600}
+  .dot{width:8px;height:8px;border-radius:50%;background:#f59e0b}
+  .dot.ok{background:#22c55e}.dot.err{background:#ef4444}
+  .badge{font-size:11px;padding:2px 7px;border-radius:999px;background:rgba(56,189,248,.2);color:#7dd3fc}
+  #topRight{position:absolute;top:max(12px,env(safe-area-inset-top));right:max(12px,env(safe-area-inset-right));
+            display:flex;align-items:center;gap:4px;padding:4px 6px}
+  #bottomBar{position:absolute;bottom:max(16px,env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);
+             display:flex;align-items:center;gap:6px;padding:6px 10px}
+  button.ico,select.sel{border:0;background:transparent;color:#f8fafc;height:36px;padding:0 10px;border-radius:999px;
+                        font-size:13px;font-weight:600;cursor:pointer;display:flex;align-items:center;gap:5px}
+  button.ico:hover,button.ico.active{background:rgba(255,255,255,.16)}
+  select.sel{background:rgba(255,255,255,.08);padding:0 8px;outline:none}
+  select.sel option{background:#0f172a;color:#f8fafc}
+  #volWrap{position:relative}
+  #volPop{position:absolute;bottom:48px;left:50%;transform:translateX(-50%);display:none;flex-direction:column;
+          align-items:center;gap:8px;padding:12px 10px;border-radius:16px}
+  #volPop.open{display:flex}
+  #volPop input[type=range]{writing-mode:bt-lr;-webkit-appearance:slider-vertical;width:24px;height:110px;accent-color:#38bdf8}
+  #ptzPanel{position:absolute;right:max(12px,env(safe-area-inset-right));top:50%;transform:translateY(-50%);
+            display:none;grid-template-columns:repeat(3,44px);gap:6px;padding:10px;border-radius:18px}
+  #ptzPanel.open{display:grid}
+  #ptzPanel button{width:44px;height:44px;border:0;border-radius:12px;background:rgba(255,255,255,.1);color:#fff;
+                   font-size:16px;font-weight:700;cursor:pointer;touch-action:none;user-select:none}
+  #ptzPanel button:active{background:rgba(56,189,248,.45)}
+  #ptzPanel button.small{font-size:12px;color:#cbd5e1}
+  #toast{position:absolute;top:max(58px,calc(env(safe-area-inset-top) + 46px));left:50%;transform:translateX(-50%);
+         padding:7px 14px;border-radius:12px;font-size:13px;background:rgba(15,23,42,.88);
+         border:1px solid rgba(255,255,255,.15);opacity:0;pointer-events:none;transition:opacity .2s}
+  #toast.show{opacity:1}
+  #playOverlay{position:absolute;inset:0;display:none;align-items:center;justify-content:center;
+               background:rgba(0,0,0,.45);z-index:20}
+  #playOverlay.show{display:flex}
+  #playOverlay button{padding:14px 26px;border:0;border-radius:999px;background:#0284c7;color:#fff;
+                      font-size:16px;font-weight:700;cursor:pointer}
+</style>
+</head>
+<body>
+<div id="stage">
+  <video id="video" playsinline autoplay muted></video>
+
+  <div id="topLeft" class="pill">
+    <span id="dot" class="dot"></span>
+    <span id="statusText">連線中…</span>
+    <span id="modeBadge" class="badge">AUTO</span>
+  </div>
+
+  <div id="topRight" class="pill">
+    <select id="qualitySel" class="sel" title="畫質">
+      <option value="spotcam">1080p</option>
+      <option value="spotcam_sd">360p</option>
+    </select>
+    <select id="protoSel" class="sel" title="串流協定">
+      <option value="auto">自動</option>
+      <option value="webrtc">WebRTC</option>
+      <option value="mse">MSE</option>
+      <option value="hls">HLS</option>
+    </select>
+    <button id="logoutBtn" class="ico" title="登出">登出</button>
+  </div>
+
+  <div id="bottomBar" class="pill">
+    <div id="volWrap">
+      <button id="volBtn" class="ico" title="音量">🔇</button>
+      <div id="volPop" class="pill">
+        <input id="volRange" type="range" min="0" max="100" value="100">
+        <button id="muteBtn" class="ico" style="height:28px;font-size:12px">取消靜音</button>
+      </div>
+    </div>
+    <button id="ptzToggle" class="ico" style="display:none" title="雲台控制">PTZ</button>
+    <button id="fsBtn" class="ico" title="全螢幕">⛶</button>
+  </div>
+
+  <div id="ptzPanel" class="pill">
+    <button id="p1Btn" class="small">P1</button>
+    <button data-cmd="up">▲</button>
+    <button id="p2Btn" class="small">P2</button>
+    <button data-cmd="left">◀</button>
+    <button id="homeBtn" class="small">⌂</button>
+    <button data-cmd="right">▶</button>
+    <div></div>
+    <button data-cmd="down">▼</button>
+    <div></div>
+  </div>
+
+  <div id="toast"></div>
+  <div id="playOverlay"><button id="tapPlayBtn">點擊開始播放</button></div>
+</div>
+
+<script>
+const video = document.getElementById('video');
+const dot = document.getElementById('dot');
+const statusText = document.getElementById('statusText');
+const modeBadge = document.getElementById('modeBadge');
+const qualitySel = document.getElementById('qualitySel');
+const protoSel = document.getElementById('protoSel');
+const logoutBtn = document.getElementById('logoutBtn');
+const volBtn = document.getElementById('volBtn');
+const volPop = document.getElementById('volPop');
+const volRange = document.getElementById('volRange');
+const muteBtn = document.getElementById('muteBtn');
+const ptzToggle = document.getElementById('ptzToggle');
+const ptzPanel = document.getElementById('ptzPanel');
+const fsBtn = document.getElementById('fsBtn');
+const toastEl = document.getElementById('toast');
+const playOverlay = document.getElementById('playOverlay');
+const tapPlayBtn = document.getElementById('tapPlayBtn');
+
+let pc = null;
+let ws = null;
+let fallbackTimer = null;
+let currentStream = 'spotcam';
+let sessionId = 0;
+let toastTimer = null;
+
+function toast(msg) {
+  toastEl.textContent = msg;
+  toastEl.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2200);
+}
+
+function setStatus(state, text, badge) {
+  dot.className = 'dot' + (state === 'ok' ? ' ok' : state === 'err' ? ' err' : '');
+  statusText.textContent = text;
+  if (badge) modeBadge.textContent = badge;
+}
+
+function cleanupPlayer() {
+  clearTimeout(fallbackTimer);
+  fallbackTimer = null;
+  if (ws) {
+    try { ws.close(); } catch (_) {}
+    ws = null;
+  }
+  if (pc) {
+    try { pc.close(); } catch (_) {}
+    pc = null;
+  }
+  video.srcObject = null;
+  video.removeAttribute('src');
+  try { video.load(); } catch (_) {}
+}
+
+function wsUrl(src) {
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${location.host}/api/ws?src=${encodeURIComponent(src)}`;
+}
+
+async function tryPlay() {
+  try {
+    await video.play();
+    playOverlay.classList.remove('show');
+  } catch (_) {
+    playOverlay.classList.add('show');
+  }
+}
+
+tapPlayBtn.addEventListener('click', () => {
+  tryPlay();
+});
+
+function startWebRTC(src, myId, allowFallback) {
+  setStatus('', 'WebRTC 連線中…', 'WebRTC');
+  const peer = new RTCPeerConnection({
+    iceServers: [
+      {urls: 'stun:stun.cloudflare.com:3478'},
+      {urls: 'stun:stun.l.google.com:19302'}
+    ]
+  });
+  pc = peer;
+  const sock = new WebSocket(wsUrl(src));
+  ws = sock;
+
+  let connected = false;
+  const triggerFallback = (reason) => {
+    if (myId !== sessionId || connected) return;
+    if (allowFallback) {
+      toast('WebRTC 穿透受限，自動切換 MSE…');
+      cleanupPlayer();
+      startMSE(src, myId, true);
+    } else {
+      setStatus('err', reason || 'WebRTC 連線失敗', 'WebRTC');
+    }
+  };
+
+  fallbackTimer = setTimeout(() => triggerFallback('WebRTC 逾時'), 5500);
+
+  peer.ontrack = (ev) => {
+    if (myId !== sessionId) return;
+    if (video.srcObject !== ev.streams[0]) {
+      video.srcObject = ev.streams[0] || new MediaStream([ev.track]);
+      tryPlay();
+    }
+  };
+
+  peer.oniceconnectionstatechange = () => {
+    if (myId !== sessionId) return;
+    const st = peer.iceConnectionState;
+    if (st === 'connected' || st === 'completed') {
+      connected = true;
+      clearTimeout(fallbackTimer);
+      setStatus('ok', qualitySel.value === 'spotcam' ? '1080p 即時' : '360p 即時', 'WebRTC');
+    } else if (st === 'failed' || st === 'disconnected') {
+      triggerFallback('WebRTC 中斷');
+    }
+  };
+
+  peer.onicecandidate = (ev) => {
+    if (ev.candidate && sock.readyState === WebSocket.OPEN) {
+      sock.send(JSON.stringify({type: 'webrtc/candidate', value: ev.candidate.candidate}));
+    }
+  };
+
+  sock.onopen = async () => {
+    if (myId !== sessionId) return;
+    peer.addTransceiver('video', {direction: 'recvonly'});
+    peer.addTransceiver('audio', {direction: 'recvonly'});
+    const offer = await peer.createOffer();
+    await peer.setLocalDescription(offer);
+    sock.send(JSON.stringify({type: 'webrtc/offer', value: peer.localDescription.sdp}));
+  };
+
+  sock.onmessage = async (ev) => {
+    if (myId !== sessionId) return;
+    try {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === 'webrtc/answer') {
+        await peer.setRemoteDescription({type: 'answer', sdp: msg.value});
+      } else if (msg.type === 'webrtc/candidate' && msg.value) {
+        await peer.addIceCandidate({candidate: msg.value, sdpMid: '0'});
+      } else if (msg.type === 'error') {
+        triggerFallback(msg.value);
+      }
+    } catch (_) {}
+  };
+
+  sock.onerror = () => triggerFallback('信令連線錯誤');
+  sock.onclose = () => {
+    if (myId === sessionId && !connected) triggerFallback('信令已關閉');
+  };
+}
+
+function startMSE(src, myId, allowFallback) {
+  const MS = window.ManagedMediaSource || window.MediaSource;
+  if (!MS) {
+    if (allowFallback) return startHLS(src, myId);
+    setStatus('err', '瀏覽器不支援 MSE', 'MSE');
+    return;
+  }
+  setStatus('', 'MSE 連線中…', 'MSE');
+  const ms = new MS();
+  video.src = URL.createObjectURL(ms);
+  const sock = new WebSocket(wsUrl(src));
+  ws = sock;
+  sock.binaryType = 'arraybuffer';
+
+  let sb = null;
+  const queue = [];
+  let started = false;
+
+  const flush = () => {
+    if (!sb || sb.updating || queue.length === 0) return;
+    try {
+      sb.appendBuffer(queue.shift());
+      if (video.buffered.length > 0) {
+        const end = video.buffered.end(video.buffered.length - 1);
+        if (end - video.currentTime > 1.8) video.currentTime = Math.max(0, end - 0.4);
+      }
+    } catch (_) {}
+  };
+
+  ms.addEventListener('sourceopen', () => {
+    if (myId !== sessionId) return;
+    sock.send(JSON.stringify({
+      type: 'mse',
+      value: 'avc1.640029,avc1.64002A,avc1.640028,avc1.4D0028,avc1.420028,avc1.42E028,avc1.42001E,avc1.42E01E,mp4a.40.2'
+    }));
+  });
+
+  fallbackTimer = setTimeout(() => {
+    if (myId === sessionId && !started && allowFallback) {
+      toast('切換 HLS 備援…');
+      cleanupPlayer();
+      startHLS(src, myId);
+    }
+  }, 6000);
+
+  sock.onmessage = (ev) => {
+    if (myId !== sessionId) return;
+    if (typeof ev.data === 'string') {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === 'mse' && msg.value) {
+          sb = ms.addSourceBuffer(msg.value);
+          sb.mode = 'segments';
+          sb.addEventListener('updateend', flush);
+        } else if (msg.type === 'error' && allowFallback) {
+          cleanupPlayer();
+          startHLS(src, myId);
+        }
+      } catch (_) {}
+      return;
+    }
+    if (!started) {
+      started = true;
+      clearTimeout(fallbackTimer);
+      setStatus('ok', qualitySel.value === 'spotcam' ? '1080p 即時' : '360p 即時', 'MSE');
+      tryPlay();
+    }
+    if (queue.length > 30) queue.shift();
+    queue.push(new Uint8Array(ev.data));
+    flush();
+  };
+
+  sock.onerror = () => {
+    if (myId === sessionId && !started && allowFallback) {
+      cleanupPlayer();
+      startHLS(src, myId);
+    } else if (myId === sessionId) {
+      setStatus('err', 'MSE 連線失敗', 'MSE');
+    }
+  };
+}
+
+function startHLS(src, myId) {
+  setStatus('', 'HLS 連線中…', 'HLS');
+  video.src = `/api/stream.m3u8?src=${encodeURIComponent(src)}`;
+  video.addEventListener('playing', () => {
+    if (myId !== sessionId) return;
+    setStatus('ok', qualitySel.value === 'spotcam' ? '1080p 即時' : '360p 即時', 'HLS');
+  }, {once: true});
+  tryPlay();
+}
+
+function connectStream() {
+  cleanupPlayer();
+  sessionId += 1;
+  const myId = sessionId;
+  currentStream = qualitySel.value;
+  const proto = protoSel.value;
+  if (proto === 'webrtc') startWebRTC(currentStream, myId, false);
+  else if (proto === 'mse') startMSE(currentStream, myId, false);
+  else if (proto === 'hls') startHLS(currentStream, myId);
+  else startWebRTC(currentStream, myId, true);
+}
+
+qualitySel.addEventListener('change', connectStream);
+protoSel.addEventListener('change', connectStream);
+
+function updateVolUI() {
+  const v = Math.round(video.volume * 100);
+  volRange.value = String(v);
+  volBtn.textContent = (video.muted || v === 0) ? '🔇' : (v < 50 ? '🔉' : '🔊');
+  muteBtn.textContent = video.muted ? '取消靜音' : '靜音';
+}
+volBtn.addEventListener('click', (e) => {
+  e.stopPropagation();
+  volPop.classList.toggle('open');
+});
+volRange.addEventListener('input', () => {
+  video.volume = Number(volRange.value) / 100;
+  if (video.volume > 0) video.muted = false;
+  updateVolUI();
+});
+muteBtn.addEventListener('click', () => {
+  video.muted = !video.muted;
+  updateVolUI();
+});
+document.addEventListener('click', (e) => {
+  if (!volPop.contains(e.target) && e.target !== volBtn) volPop.classList.remove('open');
+});
+
+fsBtn.addEventListener('click', () => {
+  const el = document.getElementById('stage');
+  if (!document.fullscreenElement) {
+    (el.requestFullscreen || el.webkitRequestFullscreen || (() => {})).call(el);
+  } else {
+    (document.exitFullscreen || document.webkitExitFullscreen || (() => {})).call(document);
+  }
+});
+
+logoutBtn.addEventListener('click', async () => {
+  await fetch('/logout', {method: 'POST'});
+  location.replace('/login');
+});
+
+// PTZ
+ptzToggle.addEventListener('click', () => {
+  ptzPanel.classList.toggle('open');
+  ptzToggle.classList.toggle('active', ptzPanel.classList.contains('open'));
+});
+
+async function ptzMove(cmd, angle) {
+  try {
+    const r = await fetch('/api/ptz/move', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({cmd, angle})
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!d.ok) toast('PTZ 失敗：' + (d.message || r.status));
+  } catch (e) {
+    toast('PTZ 錯誤：' + e.message);
+  }
+}
+async function ptzStop() {
+  try { await fetch('/api/ptz/stop', {method: 'POST'}); } catch (_) {}
+}
+async function ptzPreset(idx) {
+  try {
+    const r = await fetch('/api/ptz/preset', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({index: idx})
+    });
+    const d = await r.json().catch(() => ({}));
+    toast(d.ok ? `前往 P${idx}` : '預設點失敗');
+  } catch (_) {}
+}
+
+document.getElementById('homeBtn').addEventListener('click', () => ptzMove('home', 0));
+document.getElementById('p1Btn').addEventListener('click', () => ptzPreset(1));
+document.getElementById('p2Btn').addEventListener('click', () => ptzPreset(2));
+
+document.querySelectorAll('#ptzPanel button[data-cmd]').forEach((btn) => {
+  const cmd = btn.dataset.cmd;
+  let holdTimer = null;
+  let repeatTimer = null;
+  let held = false;
+
+  const endHold = () => {
+    clearTimeout(holdTimer);
+    clearInterval(repeatTimer);
+    holdTimer = null;
+    repeatTimer = null;
+    if (held) {
+      held = false;
+      ptzStop();
+    }
+  };
+
+  btn.addEventListener('pointerdown', (ev) => {
+    ev.preventDefault();
+    held = false;
+    ptzMove(cmd, 1);
+    holdTimer = setTimeout(() => {
+      held = true;
+      ptzMove(cmd, 8);
+      repeatTimer = setInterval(() => ptzMove(cmd, 8), 900);
+    }, 300);
+  });
+  btn.addEventListener('pointerup', endHold);
+  btn.addEventListener('pointercancel', endHold);
+  btn.addEventListener('pointerleave', endHold);
+});
+
+async function loadInfo() {
+  try {
+    const r = await fetch('/api/info');
+    if (r.status === 401) { location.replace('/login'); return; }
+    const d = await r.json();
+    if (d.ptz_enabled) {
+      ptzToggle.style.display = 'flex';
+      if (d.presets && d.presets['1']) document.getElementById('p1Btn').textContent = d.presets['1'];
+      if (d.presets && d.presets['2']) document.getElementById('p2Btn').textContent = d.presets['2'];
+    }
+  } catch (_) {}
+}
+
+updateVolUI();
+loadInfo();
+connectStream();
+</script>
+</body>
+</html>

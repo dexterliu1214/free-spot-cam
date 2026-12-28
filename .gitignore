@@ -24,3 +24,11 @@ FreeSpotCam-macos-arm64.zip
 .DS_Store
 __pycache__/
 *.pyc
+
+# WebRTC gateway local binaries, credentials, and runtime state
+webrtc/bin/
+webrtc/fsc_owsp_feed
+webrtc/web_auth.json
+webrtc/*.log
+webrtc/*.pid
+webrtc/tunnel_url.txt

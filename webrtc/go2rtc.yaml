@@ -1,0 +1,25 @@
+api:
+  listen: "127.0.0.1:1984"
+
+rtsp:
+  listen: "127.0.0.1:8554"
+
+webrtc:
+  listen: ":8555"
+  candidates:
+    - stun:8555
+  ice_servers:
+    - urls:
+        - stun:stun.cloudflare.com:3478
+        - stun:stun.l.google.com:19302
+
+streams:
+  spotcam:
+    - exec:/home/pi/free-spot-cam/webrtc/feed_rtsp.sh 0 {output}
+    - ffmpeg:spotcam#audio=aac
+  spotcam_sd:
+    - exec:/home/pi/free-spot-cam/webrtc/feed_rtsp.sh 1 {output}
+    - ffmpeg:spotcam_sd#audio=aac
+
+log:
+  level: info
