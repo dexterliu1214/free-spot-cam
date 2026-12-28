@@ -16,12 +16,6 @@ fi
 "$SCRIPT_DIR/stop_webrtc.sh" >/dev/null 2>&1 || true
 sleep 0.4
 
-if [[ ! -f "$SCRIPT_DIR/web_auth.json" ]]; then
-  NEW_PW="$(python3 -c 'import secrets; a="abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"; print("".join(secrets.choice(a) for _ in range(12)))')"
-  python3 "$SCRIPT_DIR/fsc_web_gateway.py" --auth-file "$SCRIPT_DIR/web_auth.json" --set-password "$NEW_PW"
-  echo "INITIAL_WEB_PASSWORD=$NEW_PW"
-fi
-
 echo "[1/3] Starting go2rtc (127.0.0.1:1984 / RTSP 127.0.0.1:8554 / WebRTC :8555)..."
 setsid nohup "$BIN_DIR/go2rtc" -config "$SCRIPT_DIR/go2rtc.yaml" \
   >"$SCRIPT_DIR/go2rtc.log" 2>&1 </dev/null &
@@ -40,7 +34,7 @@ setsid nohup python3 "$SCRIPT_DIR/fsc_web_gateway.py" \
   --go2rtc 127.0.0.1:1984 \
   --config "$ROOT_DIR/config.json" \
   --cloud-auth "$ROOT_DIR/cloud_auth.json" \
-  --auth-file "$SCRIPT_DIR/web_auth.json" \
+  --devices-file "$SCRIPT_DIR/approved_devices.json" \
   >"$SCRIPT_DIR/gateway.log" 2>&1 </dev/null &
 echo $! > "$SCRIPT_DIR/gateway.pid"
 

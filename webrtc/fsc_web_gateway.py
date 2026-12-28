@@ -6,7 +6,6 @@ Zero third-party dependencies (Python 3 stdlib asyncio only).
 
 import argparse
 import asyncio
-import base64
 import hashlib
 import hmac
 import http.cookies
@@ -24,14 +23,10 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 
-# MARK: - Password & Session Auth
+# MARK: - Device Whitelist & Pairing Auth
 
-PBKDF2_ITERATIONS = 200_000
-SESSION_COOKIE_NAME = "fsc_session"
 DEVICE_COOKIE_NAME = "fsc_device"
-SESSION_TTL_SEC = 365 * 24 * 3600
-RATE_LIMIT_MAX_FAILS = 8
-RATE_LIMIT_WINDOW_SEC = 300
+DEVICE_TTL_SEC = 365 * 24 * 3600
 PAIR_TTL_SEC = 60
 PAIR_MAX_PENDING = 5
 PAIR_RATE_LIMIT_MAX = 4
@@ -44,10 +39,6 @@ def make_cookie(name: str, value: str, is_https: bool, ttl: int) -> str:
     if is_https:
         cookie += "; Secure"
     return cookie
-
-
-def make_session_cookie(token: str, is_https: bool, ttl: int) -> str:
-    return make_cookie(SESSION_COOKIE_NAME, token, is_https, ttl)
 
 
 def summarize_ua(ua: str) -> str:
@@ -301,124 +292,6 @@ class PairingManager:
                 "status": "pending",
                 "remaining": max(0, int(round(r["expires_at"] - now))),
             }, None
-
-
-def generate_password(length: int = 12) -> str:
-    alphabet = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-    return "".join(secrets.choice(alphabet) for _ in range(length))
-
-
-def hash_password(password: str, salt: Optional[bytes] = None) -> Tuple[str, str]:
-    if salt is None:
-        salt = secrets.token_bytes(16)
-    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PBKDF2_ITERATIONS)
-    return base64.b64encode(salt).decode("ascii"), base64.b64encode(dk).decode("ascii")
-
-
-def verify_password(password: str, salt_b64: str, hash_b64: str) -> bool:
-    try:
-        salt = base64.b64decode(salt_b64)
-        expected = base64.b64decode(hash_b64)
-    except Exception:
-        return False
-    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PBKDF2_ITERATIONS)
-    return hmac.compare_digest(dk, expected)
-
-
-class AuthStore:
-    def __init__(self, path: Path, set_password: Optional[str] = None):
-        self.path = path
-        self.salt_b64 = ""
-        self.hash_b64 = ""
-        self.secret = b""
-        self.generated_password: Optional[str] = None
-        self.fail_log: Dict[str, List[float]] = {}
-        self._load_or_init(set_password)
-
-    def _load_or_init(self, set_password: Optional[str]) -> None:
-        if set_password is not None:
-            salt_b64, hash_b64 = hash_password(set_password)
-            secret = secrets.token_bytes(32)
-            self._save(salt_b64, hash_b64, secret)
-            self.salt_b64, self.hash_b64, self.secret = salt_b64, hash_b64, secret
-            print(f"[auth] Password updated in {self.path}", flush=True)
-            return
-
-        if self.path.exists():
-            try:
-                data = json.loads(self.path.read_text("utf-8"))
-                self.salt_b64 = data["salt"]
-                self.hash_b64 = data["hash"]
-                self.secret = base64.b64decode(data["secret"])
-                return
-            except Exception as exc:
-                print(f"[auth] Failed reading {self.path}: {exc}; regenerating", file=sys.stderr, flush=True)
-
-        pw = generate_password(12)
-        salt_b64, hash_b64 = hash_password(pw)
-        secret = secrets.token_bytes(32)
-        self._save(salt_b64, hash_b64, secret)
-        self.salt_b64, self.hash_b64, self.secret = salt_b64, hash_b64, secret
-        self.generated_password = pw
-        print(f"[auth] Generated initial web login password: {pw}", flush=True)
-
-    def _save(self, salt_b64: str, hash_b64: str, secret: bytes) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(
-            {
-                "salt": salt_b64,
-                "hash": hash_b64,
-                "secret": base64.b64encode(secret).decode("ascii"),
-                "iterations": PBKDF2_ITERATIONS,
-            },
-            indent=2,
-        ) + "\n"
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(payload, "utf-8")
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, self.path)
-
-    def is_rate_limited(self, client_ip: str) -> bool:
-        now = time.time()
-        hist = [t for t in self.fail_log.get(client_ip, []) if now - t < RATE_LIMIT_WINDOW_SEC]
-        self.fail_log[client_ip] = hist
-        return len(hist) >= RATE_LIMIT_MAX_FAILS
-
-    def record_fail(self, client_ip: str) -> None:
-        now = time.time()
-        hist = [t for t in self.fail_log.get(client_ip, []) if now - t < RATE_LIMIT_WINDOW_SEC]
-        hist.append(now)
-        self.fail_log[client_ip] = hist
-
-    def clear_fails(self, client_ip: str) -> None:
-        self.fail_log.pop(client_ip, None)
-
-    def check_password(self, password: str) -> bool:
-        return verify_password(password, self.salt_b64, self.hash_b64)
-
-    def make_token(self) -> str:
-        exp = int(time.time()) + SESSION_TTL_SEC
-        nonce = secrets.token_hex(8)
-        payload = f"{exp}.{nonce}".encode("ascii")
-        sig = hmac.new(self.secret, payload, hashlib.sha256).hexdigest()
-        return f"{exp}.{nonce}.{sig}"
-
-    def verify_token(self, token: str) -> bool:
-        if not token:
-            return False
-        parts = token.split(".")
-        if len(parts) != 3:
-            return False
-        exp_s, nonce, sig = parts
-        try:
-            exp = int(exp_s)
-        except ValueError:
-            return False
-        if exp < int(time.time()):
-            return False
-        payload = f"{exp_s}.{nonce}".encode("ascii")
-        expected = hmac.new(self.secret, payload, hashlib.sha256).hexdigest()
-        return hmac.compare_digest(sig, expected)
 
 
 # MARK: - SpotCam Cloud PTZ Client (stdlib urllib)
@@ -733,7 +606,6 @@ class WebGateway:
         go2rtc_host: str,
         go2rtc_port: int,
         web_dir: Path,
-        auth: AuthStore,
         devices: DeviceWhitelistStore,
         pairing: PairingManager,
         ptz: SpotCamCloudPtz,
@@ -741,7 +613,6 @@ class WebGateway:
         self.go2rtc_host = go2rtc_host
         self.go2rtc_port = go2rtc_port
         self.web_dir = web_dir
-        self.auth = auth
         self.devices = devices
         self.pairing = pairing
         self.ptz = ptz
@@ -835,11 +706,9 @@ class WebGateway:
             or bool(headers.get("tailscale-funnel-request"))
         )
         client_ip = get_client_ip(headers, peer)
-        session_cookie = get_cookie_value(headers, SESSION_COOKIE_NAME)
         device_cookie = get_cookie_value(headers, DEVICE_COOKIE_NAME)
         authed_device_id = self.devices.verify_cookie(device_cookie, client_ip)
-        authed_session = self.auth.verify_token(session_cookie)
-        authed = bool(authed_device_id) or authed_session
+        authed = bool(authed_device_id)
 
         try:
             # --- Localhost-only internal routes for Pi touchscreen approval dialog ---
@@ -888,7 +757,7 @@ class WebGateway:
                 res, issued_cookie = self.pairing.poll(str(d.get("req_id", "")), str(d.get("claim_secret", "")))
                 extra = []
                 if issued_cookie:
-                    extra.append(("Set-Cookie", make_cookie(DEVICE_COOKIE_NAME, issued_cookie, is_https, SESSION_TTL_SEC)))
+                    extra.append(("Set-Cookie", make_cookie(DEVICE_COOKIE_NAME, issued_cookie, is_https, DEVICE_TTL_SEC)))
                 await send_json(writer, res, 200, "OK", extra)
                 return
 
@@ -901,36 +770,10 @@ class WebGateway:
                     await send_response(writer, 200, "OK", "text/html; charset=utf-8", html)
                 return
 
-            if method == "POST" and path == "/login":
-                if self.auth.is_rate_limited(client_ip):
-                    await send_json(writer, {"ok": False, "error": "嘗試次數過多，請 5 分鐘後再試"}, 429, "Too Many Requests")
-                    return
-                pw = ""
-                ct = headers.get("content-type", "")
-                if "json" in ct:
-                    try:
-                        pw = str(json.loads(body.decode("utf-8")).get("password", ""))
-                    except Exception:
-                        pw = ""
-                else:
-                    qs = urllib.parse.parse_qs(body.decode("utf-8", errors="replace"))
-                    pw = qs.get("password", [""])[0]
-                if not self.auth.check_password(pw):
-                    self.auth.record_fail(client_ip)
-                    await asyncio.sleep(0.35)
-                    await send_json(writer, {"ok": False, "error": "密碼錯誤"}, 401, "Unauthorized")
-                    return
-                self.auth.clear_fails(client_ip)
-                tok = self.auth.make_token()
-                cookie = make_session_cookie(tok, is_https, SESSION_TTL_SEC)
-                await send_json(writer, {"ok": True}, 200, "OK", [("Set-Cookie", cookie)])
-                return
-
             if method == "POST" and path == "/logout":
-                hdrs = [
-                    ("Set-Cookie", make_session_cookie("", is_https, 0)),
-                    ("Set-Cookie", make_cookie(DEVICE_COOKIE_NAME, "", is_https, 0)),
-                ]
+                if authed_device_id:
+                    self.devices.revoke(authed_device_id)
+                hdrs = [("Set-Cookie", make_cookie(DEVICE_COOKIE_NAME, "", is_https, 0))]
                 await send_json(writer, {"ok": True}, 200, "OK", hdrs)
                 return
 
@@ -949,11 +792,7 @@ class WebGateway:
             # --- Authenticated Web UI (sliding 365-day cookie refresh) ---
             if method == "GET" and (path == "/" or path == "/index.html"):
                 html = (self.web_dir / "index.html").read_bytes()
-                extra = []
-                if authed_device_id:
-                    extra.append(("Set-Cookie", make_cookie(DEVICE_COOKIE_NAME, device_cookie, is_https, SESSION_TTL_SEC)))
-                elif authed_session:
-                    extra.append(("Set-Cookie", make_session_cookie(self.auth.make_token(), is_https, SESSION_TTL_SEC)))
+                extra = [("Set-Cookie", make_cookie(DEVICE_COOKIE_NAME, device_cookie, is_https, DEVICE_TTL_SEC))]
                 await send_response(writer, 200, "OK", "text/html; charset=utf-8", html, extra)
                 return
 
@@ -1050,16 +889,12 @@ class WebGateway:
 
 
 async def run_server(args: argparse.Namespace) -> None:
-    auth = AuthStore(Path(args.auth_file), set_password=args.set_password)
-    if args.set_password is not None:
-        return
-
     g_host, g_port_s = args.go2rtc.rsplit(":", 1)
     devices = DeviceWhitelistStore(Path(args.devices_file))
     pairing = PairingManager(devices)
     ptz = SpotCamCloudPtz(Path(args.config), Path(args.cloud_auth))
     web_dir = Path(__file__).resolve().parent / "web"
-    gw = WebGateway(g_host, int(g_port_s), web_dir, auth, devices, pairing, ptz)
+    gw = WebGateway(g_host, int(g_port_s), web_dir, devices, pairing, ptz)
 
     server = await asyncio.start_server(gw.handle_client, args.host, args.port, limit=131072)
     addrs = ", ".join(str(s.getsockname()) for s in server.sockets)
@@ -1077,9 +912,7 @@ def main() -> None:
     parser.add_argument("--go2rtc", default="127.0.0.1:1984")
     parser.add_argument("--config", default=str(root_dir / "config.json"))
     parser.add_argument("--cloud-auth", default=str(root_dir / "cloud_auth.json"))
-    parser.add_argument("--auth-file", default=str(base_dir / "web_auth.json"))
     parser.add_argument("--devices-file", default=str(base_dir / "approved_devices.json"))
-    parser.add_argument("--set-password", default=None, help="Set login password and exit")
     args = parser.parse_args()
     try:
         asyncio.run(run_server(args))

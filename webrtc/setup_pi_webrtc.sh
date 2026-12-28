@@ -38,18 +38,7 @@ else
   echo "[3/4] cloudflared already present."
 fi
 
-echo "[4/4] Checking web login credentials..."
-if [[ -f "$SCRIPT_DIR/web_auth.json" ]]; then
-  echo "  web_auth.json already exists (keeping current password)."
-elif [[ -n "${FSC_WEB_PASSWORD:-}" ]]; then
-  python3 "$SCRIPT_DIR/fsc_web_gateway.py" \
-    --config "$ROOT_DIR/config.json" \
-    --cloud-auth "$ROOT_DIR/cloud_auth.json" \
-    --auth-file "$SCRIPT_DIR/web_auth.json" \
-    --set-password "$FSC_WEB_PASSWORD"
-else
-  echo "  Will auto-generate and print initial password on first start_webrtc.sh run."
-fi
+echo "[4/4] Auth mode: Pi touchscreen approval whitelist (webrtc/approved_devices.json)."
 echo "OK: Setup complete."
 "$BIN_DIR/cloudflared" --version
 "$BIN_DIR/go2rtc" --version 2>&1 | head -n 1 || true
