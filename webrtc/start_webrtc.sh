@@ -6,6 +6,13 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 BIN_DIR="$SCRIPT_DIR/bin"
 PORT="${FSC_WEB_PORT:-8088}"
 
+if [[ -f "$SCRIPT_DIR/tunnel.env" ]]; then
+  set -a
+  # shellcheck disable=SC1091
+  source "$SCRIPT_DIR/tunnel.env"
+  set +a
+fi
+
 "$SCRIPT_DIR/stop_webrtc.sh" >/dev/null 2>&1 || true
 sleep 0.4
 
@@ -50,7 +57,19 @@ if [[ -n "${CLOUDFLARE_TUNNEL_TOKEN:-}" ]]; then
   setsid nohup "$BIN_DIR/cloudflared" tunnel --no-autoupdate run --token "$CLOUDFLARE_TUNNEL_TOKEN" \
     >"$SCRIPT_DIR/cloudflared.log" 2>&1 </dev/null &
   echo $! > "$SCRIPT_DIR/cloudflared.pid"
-  echo "OK: Named Cloudflare Tunnel started."
+  OK=0
+  for _ in $(seq 1 30); do
+    if [[ -f "$SCRIPT_DIR/cloudflared.log" ]] && grep -q "Registered tunnel connection" "$SCRIPT_DIR/cloudflared.log"; then
+      OK=1
+      break
+    fi
+    sleep 0.5
+  done
+  if [[ "$OK" -eq 1 ]]; then
+    echo "OK: Named Cloudflare Tunnel connected."
+  else
+    echo "WARN: Named Cloudflare Tunnel started, still waiting for registration. Check $SCRIPT_DIR/cloudflared.log" >&2
+  fi
 else
   setsid nohup "$BIN_DIR/cloudflared" tunnel --no-autoupdate --url "http://127.0.0.1:${PORT}" \
     >"$SCRIPT_DIR/cloudflared.log" 2>&1 </dev/null &
