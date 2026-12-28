@@ -82,6 +82,12 @@
       </div>
     </div>
     <button id="ptzToggle" class="ico" style="display:none" title="雲台控制">PTZ</button>
+    <button id="pipBtn" class="ico" style="display:none" title="子母畫面 (PiP)" aria-label="子母畫面">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="2" y="4" width="20" height="16" rx="2"/>
+        <rect x="12" y="12" width="7" height="5" rx="1" fill="currentColor"/>
+      </svg>
+    </button>
     <button id="fsBtn" class="ico" title="全螢幕">⛶</button>
   </div>
 
@@ -115,6 +121,7 @@ const volRange = document.getElementById('volRange');
 const muteBtn = document.getElementById('muteBtn');
 const ptzToggle = document.getElementById('ptzToggle');
 const ptzPanel = document.getElementById('ptzPanel');
+const pipBtn = document.getElementById('pipBtn');
 const fsBtn = document.getElementById('fsBtn');
 const toastEl = document.getElementById('toast');
 const playOverlay = document.getElementById('playOverlay');
@@ -385,12 +392,62 @@ document.addEventListener('click', (e) => {
   if (!volPop.contains(e.target) && e.target !== volBtn) volPop.classList.remove('open');
 });
 
+// Picture-in-Picture (W3C standard + Safari/iOS WebKit fallback)
+function hasStandardPiP() {
+  return 'pictureInPictureEnabled' in document &&
+         document.pictureInPictureEnabled &&
+         typeof video.requestPictureInPicture === 'function';
+}
+function hasWebKitPiP() {
+  return typeof video.webkitSupportsPresentationMode === 'function' &&
+         video.webkitSupportsPresentationMode('picture-in-picture');
+}
+function isInPiP() {
+  if (document.pictureInPictureElement === video) return true;
+  if (video.webkitPresentationMode === 'picture-in-picture') return true;
+  return false;
+}
+function updatePipUI() {
+  const supported = hasStandardPiP() || hasWebKitPiP();
+  pipBtn.style.display = supported ? 'flex' : 'none';
+  pipBtn.classList.toggle('active', isInPiP());
+}
+video.addEventListener('loadedmetadata', updatePipUI);
+video.addEventListener('enterpictureinpicture', updatePipUI);
+video.addEventListener('leavepictureinpicture', updatePipUI);
+video.addEventListener('webkitpresentationmodechanged', updatePipUI);
+pipBtn.addEventListener('click', async () => {
+  if (video.readyState < 1 || video.videoWidth === 0) {
+    toast('畫面尚未就緒，請稍候再試');
+    return;
+  }
+  try {
+    if (hasStandardPiP()) {
+      if (document.pictureInPictureElement) {
+        await document.exitPictureInPicture();
+      } else {
+        await video.requestPictureInPicture();
+      }
+    } else if (hasWebKitPiP()) {
+      video.webkitSetPresentationMode(isInPiP() ? 'inline' : 'picture-in-picture');
+    } else {
+      toast('此瀏覽器不支援 PiP');
+    }
+  } catch (e) {
+    toast('目前協定或瀏覽器暫不支援 PiP，可切至 MSE / HLS 試試');
+  }
+});
+updatePipUI();
+
 fsBtn.addEventListener('click', () => {
   const el = document.getElementById('stage');
   if (!document.fullscreenElement) {
-    (el.requestFullscreen || el.webkitRequestFullscreen || (() => {})).call(el);
+    const req = el.requestFullscreen || el.webkitRequestFullscreen;
+    if (req) req.call(el);
+    else if (typeof video.webkitEnterFullscreen === 'function') video.webkitEnterFullscreen();
   } else {
-    (document.exitFullscreen || document.webkitExitFullscreen || (() => {})).call(document);
+    const exit = document.exitFullscreen || document.webkitExitFullscreen;
+    if (exit) exit.call(document);
   }
 });
 
