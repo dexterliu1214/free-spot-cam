@@ -51,9 +51,11 @@ for _ in $(seq 1 30); do
   sleep 0.2
 done
 
-echo "[3/3] Starting cloudflared tunnel..."
+echo "[3/3] Starting public tunnel..."
 rm -f "$SCRIPT_DIR/cloudflared.log" "$SCRIPT_DIR/tunnel_url.txt"
-if [[ -n "${CLOUDFLARE_TUNNEL_TOKEN:-}" ]]; then
+if [[ "${TUNNEL_MODE:-}" == "tailscale" ]]; then
+  echo "OK: Using Tailscale Funnel (managed by tailscaled)."
+elif [[ -n "${CLOUDFLARE_TUNNEL_TOKEN:-}" ]]; then
   setsid nohup "$BIN_DIR/cloudflared" tunnel --no-autoupdate run --token "$CLOUDFLARE_TUNNEL_TOKEN" \
     >"$SCRIPT_DIR/cloudflared.log" 2>&1 </dev/null &
   echo $! > "$SCRIPT_DIR/cloudflared.pid"
