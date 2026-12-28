@@ -1243,6 +1243,7 @@ struct IconSet {
     SDL_Texture* plus = nullptr;
     SDL_Texture* minus = nullptr;
     SDL_Texture* update = nullptr;
+    SDL_Texture* devices = nullptr;
 
     template <typename Fn>
     static SDL_Texture* bake(SDL_Renderer* r, int sz, Fn sdf) {
@@ -1382,6 +1383,16 @@ struct IconSet {
             float tray = sd_segment(x, y, -0.52f, 0.50f, 0.52f, 0.50f) - 0.085f;
             return std::min({stem, l1, l2, tray});
         });
+        devices = bake(r, kSz, [](float x, float y) {
+            // Clean 3-row checklist / whitelist icon
+            float d1 = sd_circle(x, y, -0.50f, -0.40f, 0.11f);
+            float d2 = sd_circle(x, y, -0.50f,  0.00f, 0.11f);
+            float d3 = sd_circle(x, y, -0.50f,  0.40f, 0.11f);
+            float l1 = sd_segment(x, y, -0.18f, -0.40f, 0.56f, -0.40f) - 0.085f;
+            float l2 = sd_segment(x, y, -0.18f,  0.00f, 0.56f,  0.00f) - 0.085f;
+            float l3 = sd_segment(x, y, -0.18f,  0.40f, 0.56f,  0.40f) - 0.085f;
+            return std::min({d1, d2, d3, l1, l2, l3});
+        });
     }
 
     void destroy() {
@@ -1389,7 +1400,7 @@ struct IconSet {
         kill(speaker_mute); kill(speaker_low); kill(speaker_mid); kill(speaker_high);
         kill(ptz); kill(full_enter); kill(full_exit); kill(account); kill(close_x);
         kill(home); kill(chev_up); kill(chev_down); kill(chev_left); kill(chev_right);
-        kill(plus); kill(minus); kill(update);
+        kill(plus); kill(minus); kill(update); kill(devices);
     }
 };
 
@@ -1421,6 +1432,7 @@ enum class HudButtonId {
     VolMute = 17,
     PtzToggle = 18,
     Update = 19,
+    Devices = 20,
 };
 
 struct HudLayout {
@@ -1428,6 +1440,7 @@ struct HudLayout {
     SDL_Rect bottom_dock {};
     SDL_Rect btn_ptz_toggle {};
     SDL_Rect btn_update {};
+    SDL_Rect btn_devices {};
     SDL_Rect btn_setup {};
     SDL_Rect btn_exit {};
     SDL_Rect btn_mute {};
@@ -1462,7 +1475,8 @@ HudLayout compute_hud_layout(int out_w, int out_h, bool has_ptz) {
 
     const int setup_w = exit_w;
     l.btn_setup = SDL_Rect {l.btn_exit.x - 8 - setup_w, l.top_bar.y + 5, setup_w, exit_h};
-    l.btn_update = SDL_Rect {l.btn_setup.x - 8 - setup_w, l.top_bar.y + 5, setup_w, exit_h};
+    l.btn_devices = SDL_Rect {l.btn_setup.x - 8 - setup_w, l.top_bar.y + 5, setup_w, exit_h};
+    l.btn_update = SDL_Rect {l.btn_devices.x - 8 - setup_w, l.top_bar.y + 5, setup_w, exit_h};
 
     const int dock_h = (out_h >= 400) ? 68 : 58;
     const int pad = 10;
@@ -1543,6 +1557,7 @@ void draw_hud_overlay(SDL_Renderer* r, const HudLayout& l, const IconSet& icons,
                       bool ptz_panel_open,
                       bool is_fullscreen,
                       bool update_available,
+                      bool devices_open,
                       bool setup_active, const std::string& setup_url,
                       const QrCode* setup_qr,
                       HudButtonId pressed_btn, bool flash_active,
@@ -1579,6 +1594,13 @@ void draw_hud_overlay(SDL_Renderer* r, const HudLayout& l, const IconSet& icons,
             SDL_SetRenderDrawColor(r, flash_col.r, flash_col.g, flash_col.b, flash_col.a);
             SDL_RenderFillRect(r, &l.btn_update);
         }
+    }
+
+    draw_panel(r, l.btn_devices, devices_open ? active_bg : btn_bg, devices_open ? active_bd : btn_border);
+    draw_icon_centered(r, l.btn_devices, icons.devices, 26, text_white);
+    if (flash_active && pressed_btn == HudButtonId::Devices) {
+        SDL_SetRenderDrawColor(r, flash_col.r, flash_col.g, flash_col.b, flash_col.a);
+        SDL_RenderFillRect(r, &l.btn_devices);
     }
 
     draw_panel(r, l.btn_setup, setup_active ? setup_bg : btn_bg, setup_active ? setup_bd : btn_border);
@@ -1982,6 +2004,169 @@ static void draw_pair_approval_overlay(SDL_Renderer* r, int out_w, int out_h, co
     SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_NONE);
 }
 
+// MARK: - Localhost-only Approved Device Whitelist Manager (Pi Touchscreen)
+
+struct ApprovedDevice {
+    std::string device_id;
+    std::string label;
+    std::string ua;
+    std::string geo;
+};
+
+static std::vector<ApprovedDevice> fetch_approved_devices(int port) {
+    std::vector<ApprovedDevice> out;
+    std::string json = local_http_request(port, "GET", "/internal/devices", "");
+    if (json.empty()) return out;
+    size_t arr = json.find("\"devices\"");
+    if (arr == std::string::npos) return out;
+    size_t pos = json.find('[', arr);
+    if (pos == std::string::npos) return out;
+    ++pos;
+    while (pos < json.size()) {
+        size_t os = json.find('{', pos);
+        size_t ae = json.find(']', pos);
+        if (os == std::string::npos || (ae != std::string::npos && ae < os)) break;
+        int depth = 0;
+        bool in_str = false;
+        size_t oe = std::string::npos;
+        for (size_t i = os; i < json.size(); ++i) {
+            char c = json[i];
+            if (in_str) {
+                if (c == '\\') { ++i; continue; }
+                if (c == '"') in_str = false;
+                continue;
+            }
+            if (c == '"') in_str = true;
+            else if (c == '{') ++depth;
+            else if (c == '}') {
+                --depth;
+                if (depth == 0) { oe = i; break; }
+            }
+        }
+        if (oe == std::string::npos) break;
+        std::string obj = json.substr(os, oe - os + 1);
+        ApprovedDevice d;
+        d.device_id = simple_json_str(obj, "device_id");
+        d.label = simple_json_str(obj, "label");
+        d.ua = simple_json_str(obj, "ua");
+        d.geo = simple_json_str(obj, "geo");
+        if (d.label.empty()) d.label = d.ua;
+        if (d.geo.empty()) d.geo = "UNKNOWN";
+        if (!d.device_id.empty()) out.push_back(std::move(d));
+        pos = oe + 1;
+    }
+    return out;
+}
+
+static bool revoke_approved_device(int port, const std::string& device_id) {
+    std::string body = std::string("{\"device_id\":\"") + device_id + "\"}";
+    std::string resp = local_http_request(port, "POST", "/internal/devices/revoke", body);
+    return resp.find("\"ok\": true") != std::string::npos || resp.find("\"ok\":true") != std::string::npos;
+}
+
+struct DevicesModalRects {
+    SDL_Rect card {};
+    SDL_Rect btn_prev {};
+    SDL_Rect btn_next {};
+    SDL_Rect btn_close {};
+    std::vector<SDL_Rect> row_rects;
+    std::vector<SDL_Rect> del_rects;
+    int per_page = 4;
+};
+
+static DevicesModalRects compute_devices_modal_rects(int out_w, int out_h, int total_count, int page) {
+    DevicesModalRects m;
+    m.per_page = (out_h >= 420) ? 4 : 3;
+    int cw = std::min(out_w - 28, 600);
+    int row_h = (out_h >= 420) ? 58 : 48;
+    int row_gap = 8;
+    int header_h = 52;
+    int footer_h = 64;
+    int ch = std::min(out_h - 24, header_h + m.per_page * row_h + (m.per_page - 1) * row_gap + footer_h);
+    m.card = SDL_Rect{(out_w - cw) / 2, (out_h - ch) / 2, cw, ch};
+
+    int start = page * m.per_page;
+    int visible = std::max(0, std::min(m.per_page, total_count - start));
+    int y = m.card.y + header_h;
+    for (int i = 0; i < visible; ++i) {
+        SDL_Rect row{m.card.x + 16, y, cw - 32, row_h};
+        SDL_Rect del{row.x + row.w - 78, row.y + (row_h - 40) / 2, 70, 40};
+        m.row_rects.push_back(row);
+        m.del_rects.push_back(del);
+        y += row_h + row_gap;
+    }
+
+    int fy = m.card.y + ch - 52;
+    m.btn_close = SDL_Rect{m.card.x + (cw - 140) / 2, fy, 140, 40};
+    m.btn_prev  = SDL_Rect{m.card.x + 16, fy, 92, 40};
+    m.btn_next  = SDL_Rect{m.card.x + cw - 108, fy, 92, 40};
+    return m;
+}
+
+static void draw_devices_modal(SDL_Renderer* r, int out_w, int out_h,
+                               const std::vector<ApprovedDevice>& devs, int page) {
+    int total = static_cast<int>(devs.size());
+    DevicesModalRects m = compute_devices_modal_rects(out_w, out_h, total, page);
+    int total_pages = std::max(1, (total + m.per_page - 1) / m.per_page);
+
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(r, 0, 0, 0, 155);
+    SDL_Rect full{0, 0, out_w, out_h};
+    SDL_RenderFillRect(r, &full);
+
+    draw_panel(r, m.card, SDL_Color{15, 23, 36, 245}, SDL_Color{56, 189, 248, 255});
+
+    SDL_Color white{248, 250, 252, 255};
+    SDL_Color accent{125, 211, 252, 255};
+    SDL_Color dim{185, 198, 216, 255};
+
+    SDL_Rect title_r{m.card.x + 16, m.card.y + 14, m.card.w - 32, 24};
+    draw_text_centered(r, title_r, "APPROVED DEVICES (" + std::to_string(total) + ")", 2, accent);
+
+    if (total == 0) {
+        SDL_Rect empty_r{m.card.x + 20, m.card.y + 90, m.card.w - 40, 40};
+        draw_text_centered(r, empty_r, "NO APPROVED DEVICES", 2, dim);
+    } else {
+        int start = page * m.per_page;
+        for (size_t i = 0; i < m.row_rects.size(); ++i) {
+            const ApprovedDevice& d = devs[static_cast<size_t>(start) + i];
+            const SDL_Rect& row = m.row_rects[i];
+            const SDL_Rect& del = m.del_rects[i];
+            draw_panel(r, row, SDL_Color{28, 38, 54, 240}, SDL_Color{100, 116, 139, 170});
+
+            int max_chars = std::max(10, (del.x - row.x - 20) / 12);
+            std::string top = d.label;
+            if (!d.ua.empty() && top != d.ua && static_cast<int>(top.size() + d.ua.size() + 3) <= max_chars) {
+                top += " / " + d.ua;
+            }
+            if (static_cast<int>(top.size()) > max_chars) top = top.substr(0, static_cast<size_t>(max_chars));
+            std::string bot = d.geo;
+            if (static_cast<int>(bot.size()) > max_chars) bot = bot.substr(0, static_cast<size_t>(max_chars));
+
+            draw_text(r, row.x + 12, row.y + 10, top, 2, white);
+            draw_text(r, row.x + 12, row.y + row.h - 22, bot, 2, dim);
+
+            draw_panel(r, del, SDL_Color{185, 28, 28, 240}, SDL_Color{252, 165, 165, 255});
+            draw_text_centered(r, del, "DEL", 2, white);
+        }
+    }
+
+    if (total_pages > 1) {
+        if (page > 0) {
+            draw_panel(r, m.btn_prev, SDL_Color{38, 46, 58, 235}, SDL_Color{148, 163, 184, 200});
+            draw_text_centered(r, m.btn_prev, "PREV", 2, white);
+        }
+        if (page + 1 < total_pages) {
+            draw_panel(r, m.btn_next, SDL_Color{38, 46, 58, 235}, SDL_Color{148, 163, 184, 200});
+            draw_text_centered(r, m.btn_next, "NEXT", 2, white);
+        }
+    }
+
+    draw_panel(r, m.btn_close, SDL_Color{45, 55, 72, 240}, SDL_Color{148, 163, 184, 220});
+    draw_text_centered(r, m.btn_close, "CLOSE", 2, white);
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_NONE);
+}
+
 int main(int argc, char** argv) {
     fsc_global_init();
     av_log_set_level(AV_LOG_WARNING);
@@ -2137,6 +2322,9 @@ int main(int argc, char** argv) {
     PairApprovalPoller pair_poller(8088);
     pair_poller.start();
     std::string last_pair_key;
+    bool devices_modal_open = false;
+    std::vector<ApprovedDevice> approved_devices;
+    int devices_page = 0;
 
     std::mutex update_mu;
     FscUpdateInfo update_info {};
@@ -2361,6 +2549,46 @@ int main(int argc, char** argv) {
             return true;
         }
 
+        if (devices_modal_open) {
+            DevicesModalRects m = compute_devices_modal_rects(out_w, out_h, static_cast<int>(approved_devices.size()), devices_page);
+            int total_pages = std::max(1, (static_cast<int>(approved_devices.size()) + m.per_page - 1) / m.per_page);
+            if (point_in_rect(px, py, m.btn_close) || !point_in_rect(px, py, m.card)) {
+                devices_modal_open = false;
+                hud_last_touch_ms = now_ms;
+                return true;
+            }
+            if (devices_page > 0 && point_in_rect(px, py, m.btn_prev)) {
+                --devices_page;
+                hud_last_touch_ms = now_ms;
+                return true;
+            }
+            if (devices_page + 1 < total_pages && point_in_rect(px, py, m.btn_next)) {
+                ++devices_page;
+                hud_last_touch_ms = now_ms;
+                return true;
+            }
+            int start = devices_page * m.per_page;
+            for (size_t i = 0; i < m.del_rects.size(); ++i) {
+                if (point_in_rect(px, py, m.del_rects[i])) {
+                    size_t idx = static_cast<size_t>(start) + i;
+                    if (idx < approved_devices.size()) {
+                        std::string dev_id = approved_devices[idx].device_id;
+                        if (revoke_approved_device(8088, dev_id)) {
+                            approved_devices.erase(approved_devices.begin() + static_cast<std::ptrdiff_t>(idx));
+                            int new_pages = std::max(1, (static_cast<int>(approved_devices.size()) + m.per_page - 1) / m.per_page);
+                            if (devices_page >= new_pages) devices_page = new_pages - 1;
+                            set_toast(state, "DEVICE REMOVED");
+                        } else {
+                            set_toast(state, "REMOVE FAILED");
+                        }
+                    }
+                    hud_last_touch_ms = now_ms;
+                    return true;
+                }
+            }
+            return true;
+        }
+
         HudLayout layout = compute_hud_layout(out_w, out_h, has_ptz);
 
         if (!hud_visible) {
@@ -2411,6 +2639,21 @@ int main(int argc, char** argv) {
         if (update_available.load() && point_in_rect(px, py, layout.btn_update)) {
             flash(HudButtonId::Update);
             start_self_update();
+            return true;
+        }
+        if (point_in_rect(px, py, layout.btn_devices)) {
+            flash(HudButtonId::Devices);
+            vol_panel_open = false;
+            dragging_vol = false;
+            ptz_panel_open = false;
+            if (web_setup.is_running()) web_setup.stop();
+            devices_modal_open = !devices_modal_open;
+            if (devices_modal_open) {
+                approved_devices = fetch_approved_devices(8088);
+                devices_page = 0;
+            }
+            hud_visible = true;
+            hud_last_touch_ms = now_ms;
             return true;
         }
         if (point_in_rect(px, py, layout.btn_setup)) {
@@ -2715,7 +2958,7 @@ int main(int argc, char** argv) {
 
         const bool setup_active = web_setup.is_running();
         const bool is_live = state.connected.load() && state.video_frames.load() > 0;
-        if (!opts.show_hud && !setup_active && is_live && hud_visible && (now_ms - hud_last_touch_ms) >= kHudAutoHideMs) {
+        if (!opts.show_hud && !setup_active && !devices_modal_open && is_live && hud_visible && (now_ms - hud_last_touch_ms) >= kHudAutoHideMs) {
             hud_visible = false;
             vol_panel_open = false;
             dragging_vol = false;
@@ -2871,6 +3114,7 @@ int main(int argc, char** argv) {
                                  state.muted.load(), state.volume_pct.load(),
                                  vol_panel_open, ptz_panel_open, is_fullscreen,
                                  update_available.load(),
+                                 devices_modal_open,
                                  setup_active, setup_active ? web_setup.url_upper() : "",
                                  qr_ptr,
                                  pressed_btn, flash_active, active_toast);
@@ -2886,6 +3130,8 @@ int main(int argc, char** argv) {
             }
             if (active_pair.active) {
                 draw_pair_approval_overlay(renderer, out_w, out_h, active_pair);
+            } else if (devices_modal_open) {
+                draw_devices_modal(renderer, out_w, out_h, approved_devices, devices_page);
             }
             SDL_RenderPresent(renderer);
         }

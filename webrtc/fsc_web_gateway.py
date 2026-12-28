@@ -207,7 +207,7 @@ class DeviceWhitelistStore:
         self.dirty = False
         self.last_save = time.time()
 
-    def approve(self, name: str, ua_summary: str, client_ip: str, location: str = "") -> Tuple[str, str]:
+    def approve(self, name: str, ua_summary: str, client_ip: str, location: str = "", geo: str = "") -> Tuple[str, str]:
         device_id = secrets.token_hex(8)
         secret_hex = secrets.token_hex(32)
         token_hash = hashlib.sha256(secret_hex.encode("ascii")).hexdigest()
@@ -222,17 +222,20 @@ class DeviceWhitelistStore:
                 "last_seen": now_iso,
                 "last_ip": client_ip,
                 "location": location,
+                "geo": geo,
             }
             self._save_locked()
         return device_id, f"{device_id}.{secret_hex}"
 
-    def set_location(self, device_id: str, ip: str, location: str) -> None:
+    def set_location(self, device_id: str, ip: str, location: str, geo: str = "") -> None:
         with self.lock:
             entry = self.devices.get(device_id)
             if not entry:
                 return
-            if entry.get("last_ip") == ip and entry.get("location") != location:
+            if entry.get("last_ip") == ip and (entry.get("location") != location or entry.get("geo") != geo):
                 entry["location"] = location
+                if geo:
+                    entry["geo"] = geo
                 self._save_locked()
 
     def verify_cookie(self, cookie_val: str, client_ip: str) -> Optional[str]:
@@ -252,6 +255,7 @@ class DeviceWhitelistStore:
             if client_ip and entry.get("last_ip") != client_ip:
                 entry["last_ip"] = client_ip
                 entry["location"] = ""
+                entry["geo"] = ""
                 self.dirty = True
             elif time.time() - self.last_save > 300:
                 self.dirty = True
@@ -272,6 +276,7 @@ class DeviceWhitelistStore:
                         "last_seen": entry.get("last_seen", ""),
                         "last_ip": entry.get("last_ip", ""),
                         "location": entry.get("location", ""),
+                        "geo": entry.get("geo", ""),
                         "current": (dev_id == current_device_id),
                     }
                 )
@@ -378,7 +383,7 @@ class PairingManager:
                 return False, r["status"]
             if allow:
                 r["status"] = "approved"
-                dev_id, cookie_val = self.devices.approve(r["name"], r["ua"], r["ip"], r.get("location", ""))
+                dev_id, cookie_val = self.devices.approve(r["name"], r["ua"], r["ip"], r.get("location", ""), r.get("geo", ""))
                 r["device_id"] = dev_id
                 r["issued_cookie"] = cookie_val
                 print(f"[pair] Approved device {dev_id} ({r['name']} / {r['ip']})", flush=True)
@@ -414,7 +419,7 @@ class PairingManager:
                     "remaining_attempts": left,
                     "error": f"驗證碼錯誤（剩餘 {left} 次機會）",
                 }, None
-            dev_id, cookie_val = self.devices.approve(r["name"], r["ua"], r["ip"], r.get("location", ""))
+            dev_id, cookie_val = self.devices.approve(r["name"], r["ua"], r["ip"], r.get("location", ""), r.get("geo", ""))
             del self.requests[req_id]
             print(f"[pair] Verified & approved device {dev_id} ({r['name']} / {r.get('location') or r['ip']})", flush=True)
             return 200, {"ok": True, "status": "approved"}, cookie_val
@@ -875,6 +880,32 @@ class WebGateway:
                     ok, st = self.pairing.decide(req_id, allow)
                     await send_json(writer, {"ok": ok, "status": st}, 200 if ok else 404, "OK" if ok else "Not Found")
                     return
+                if method == "GET" and path == "/internal/devices":
+                    devs = self.devices.list_devices()
+                    for item in devs:
+                        if (not item.get("geo") or not item.get("location")) and item.get("last_ip"):
+                            disp_loc, pi_geo = await asyncio.to_thread(self.geo.lookup, item["last_ip"])
+                            item["location"] = disp_loc
+                            item["geo"] = pi_geo
+                            self.devices.set_location(item["device_id"], item["last_ip"], disp_loc, pi_geo)
+                        item["label"] = sanitize_ascii_label(item.get("name", ""), item.get("ua_summary", ""))
+                        item["ua"] = item.get("ua_summary", "")
+                        if not item.get("geo"):
+                            item["geo"] = "UNKNOWN"
+                    await send_json(writer, {"ok": True, "devices": devs})
+                    return
+                if method == "POST" and path == "/internal/devices/revoke":
+                    try:
+                        d = json.loads(body.decode("utf-8") or "{}")
+                    except Exception:
+                        await send_json(writer, {"ok": False, "error": "Invalid JSON"}, 400, "Bad Request")
+                        return
+                    dev_id = str(d.get("device_id", ""))
+                    ok = self.devices.revoke(dev_id)
+                    if ok:
+                        print(f"[devices] Revoked device {dev_id} from Pi touchscreen", flush=True)
+                    await send_json(writer, {"ok": ok}, 200 if ok else 404, "OK" if ok else "Not Found")
+                    return
                 await send_json(writer, {"ok": False, "error": "Not found"}, 404, "Not Found")
                 return
 
@@ -958,27 +989,6 @@ class WebGateway:
                 html = (self.web_dir / "index.html").read_bytes()
                 extra = [("Set-Cookie", make_cookie(DEVICE_COOKIE_NAME, device_cookie, is_https, DEVICE_TTL_SEC))]
                 await send_response(writer, 200, "OK", "text/html; charset=utf-8", html, extra)
-                return
-
-            # --- Device Whitelist Management ---
-            if method == "GET" and path == "/api/devices":
-                devs = self.devices.list_devices(authed_device_id)
-                for item in devs:
-                    if not item.get("location") and item.get("last_ip"):
-                        disp_loc, _ = await asyncio.to_thread(self.geo.lookup, item["last_ip"])
-                        item["location"] = disp_loc
-                        self.devices.set_location(item["device_id"], item["last_ip"], disp_loc)
-                await send_json(writer, {"ok": True, "devices": devs})
-                return
-
-            if method == "POST" and path == "/api/devices/revoke":
-                try:
-                    d = json.loads(body.decode("utf-8") or "{}")
-                except Exception:
-                    await send_json(writer, {"ok": False, "error": "Invalid JSON"}, 400, "Bad Request")
-                    return
-                ok = self.devices.revoke(str(d.get("device_id", "")))
-                await send_json(writer, {"ok": ok}, 200 if ok else 404, "OK" if ok else "Not Found")
                 return
 
             # --- Info & PTZ APIs ---
