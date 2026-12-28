@@ -28,9 +28,20 @@ from typing import Dict, List, Optional, Tuple
 
 PBKDF2_ITERATIONS = 200_000
 SESSION_COOKIE_NAME = "fsc_session"
-SESSION_TTL_SEC = 7 * 24 * 3600
+SESSION_TTL_SEC = 365 * 24 * 3600
 RATE_LIMIT_MAX_FAILS = 8
 RATE_LIMIT_WINDOW_SEC = 300
+
+
+def make_session_cookie(token: str, is_https: bool, ttl: int) -> str:
+    expires = email.utils.formatdate(time.time() + ttl, usegmt=True) if ttl > 0 else "Thu, 01 Jan 1970 00:00:00 GMT"
+    cookie = (
+        f"{SESSION_COOKIE_NAME}={token}; HttpOnly; Path=/; SameSite=Lax; "
+        f"Max-Age={ttl}; Expires={expires}"
+    )
+    if is_https:
+        cookie += "; Secure"
+    return cookie
 
 
 def generate_password(length: int = 12) -> str:
@@ -546,7 +557,10 @@ class WebGateway:
                 writer.close()
                 return
 
-        is_https = headers.get("x-forwarded-proto", "").lower() == "https"
+        is_https = (
+            headers.get("x-forwarded-proto", "").lower() == "https"
+            or bool(headers.get("tailscale-funnel-request"))
+        )
         cookie_token = get_session_token(headers)
         authed = self.auth.verify_token(cookie_token)
         client_ip = get_client_ip(headers, peer)
@@ -582,16 +596,12 @@ class WebGateway:
                     return
                 self.auth.clear_fails(client_ip)
                 tok = self.auth.make_token()
-                cookie = f"{SESSION_COOKIE_NAME}={tok}; HttpOnly; Path=/; SameSite=Lax; Max-Age={SESSION_TTL_SEC}"
-                if is_https:
-                    cookie += "; Secure"
+                cookie = make_session_cookie(tok, is_https, SESSION_TTL_SEC)
                 await send_json(writer, {"ok": True}, 200, "OK", [("Set-Cookie", cookie)])
                 return
 
             if method == "POST" and path == "/logout":
-                cookie = f"{SESSION_COOKIE_NAME}=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0"
-                if is_https:
-                    cookie += "; Secure"
+                cookie = make_session_cookie("", is_https, 0)
                 await send_json(writer, {"ok": True}, 200, "OK", [("Set-Cookie", cookie)])
                 return
 
@@ -607,10 +617,11 @@ class WebGateway:
                     await send_json(writer, {"ok": False, "error": "Unauthorized"}, 401, "Unauthorized")
                 return
 
-            # --- Authenticated Web UI ---
+            # --- Authenticated Web UI (sliding 365-day cookie refresh) ---
             if method == "GET" and (path == "/" or path == "/index.html"):
                 html = (self.web_dir / "index.html").read_bytes()
-                await send_response(writer, 200, "OK", "text/html; charset=utf-8", html)
+                refreshed = make_session_cookie(self.auth.make_token(), is_https, SESSION_TTL_SEC)
+                await send_response(writer, 200, "OK", "text/html; charset=utf-8", html, [("Set-Cookie", refreshed)])
                 return
 
             # --- Info & PTZ APIs ---

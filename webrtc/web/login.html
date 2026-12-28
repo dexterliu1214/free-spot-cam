@@ -22,6 +22,7 @@
          background:#0284c7;color:#fff;font-size:16px;font-weight:600;cursor:pointer}
   button:disabled{opacity:.55;cursor:not-allowed}
   .msg{margin-top:12px;min-height:18px;font-size:13px;color:#f87171}
+  .hint{margin-top:8px;font-size:12px;color:#64748b;text-align:center}
 </style>
 </head>
 <body>
@@ -29,9 +30,11 @@
   <h1>FreeSpotCam</h1>
   <p>輸入密碼以觀看即時 WebRTC 畫面與控制攝影機旋轉。</p>
   <form id="form">
+    <input type="text" name="username" value="freespotcam" autocomplete="username" style="display:none" tabindex="-1" aria-hidden="true">
     <label for="pw">存取密碼</label>
-    <input id="pw" type="password" autocomplete="current-password" placeholder="輸入密碼" required autofocus>
+    <input id="pw" name="password" type="password" autocomplete="current-password" placeholder="輸入密碼" required autofocus>
     <button id="btn" type="submit">登入</button>
+    <div class="hint">登入後此瀏覽器將自動記住 365 天，每次開啟自動續期。</div>
     <div id="msg" class="msg"></div>
   </form>
 </div>
