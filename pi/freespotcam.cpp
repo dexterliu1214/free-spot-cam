@@ -1930,20 +1930,19 @@ private:
     std::thread worker_;
 };
 
-static void compute_pair_dialog_rects(int out_w, int out_h, SDL_Rect& card, SDL_Rect& btn_allow, SDL_Rect& btn_deny) {
+static void compute_pair_dialog_rects(int out_w, int out_h, SDL_Rect& card, SDL_Rect& btn_cancel) {
     int cw = std::min(out_w - 32, 460);
-    int ch = std::min(out_h - 32, 270);
+    int ch = std::min(out_h - 32, 274);
     card = SDL_Rect{(out_w - cw) / 2, (out_h - ch) / 2, cw, ch};
-    int bw = (cw - 56) / 2;
-    int bh = 58;
-    int by = card.y + ch - bh - 20;
-    btn_allow = SDL_Rect{card.x + 20, by, bw, bh};
-    btn_deny  = SDL_Rect{card.x + 20 + bw + 16, by, bw, bh};
+    int bw = std::min(cw - 80, 220);
+    int bh = 50;
+    int by = card.y + ch - bh - 18;
+    btn_cancel = SDL_Rect{card.x + (cw - bw) / 2, by, bw, bh};
 }
 
 static void draw_pair_approval_overlay(SDL_Renderer* r, int out_w, int out_h, const PendingPair& p) {
-    SDL_Rect card, btn_allow, btn_deny;
-    compute_pair_dialog_rects(out_w, out_h, card, btn_allow, btn_deny);
+    SDL_Rect card, btn_cancel;
+    compute_pair_dialog_rects(out_w, out_h, card, btn_cancel);
 
     SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
     SDL_SetRenderDrawColor(r, 0, 0, 0, 155);
@@ -1956,29 +1955,26 @@ static void draw_pair_approval_overlay(SDL_Renderer* r, int out_w, int out_h, co
     SDL_Color accent{125, 211, 252, 255};
     SDL_Color dim{185, 198, 216, 255};
 
-    SDL_Rect title_r{card.x + 16, card.y + 16, card.w - 32, 26};
-    draw_text_centered(r, title_r, "ALLOW WEB VIEWER?", 2, accent);
+    SDL_Rect title_r{card.x + 16, card.y + 16, card.w - 32, 24};
+    draw_text_centered(r, title_r, "WEB PAIR CODE", 2, accent);
 
-    SDL_Rect code_box{card.x + 60, card.y + 48, card.w - 120, 48};
-    draw_panel(r, code_box, SDL_Color{8, 13, 22, 245}, SDL_Color{56, 189, 248, 220});
-    draw_text_centered(r, code_box, "CODE " + p.code, 3, white);
+    SDL_Rect code_box{card.x + 56, card.y + 48, card.w - 112, 68};
+    draw_panel(r, code_box, SDL_Color{8, 13, 22, 248}, SDL_Color{56, 189, 248, 235});
+    draw_text_centered(r, code_box, p.code, 5, white);
 
     std::string line1 = p.label.empty() ? p.ua : p.label;
     if (!p.ua.empty() && line1 != p.ua && (line1.size() + p.ua.size() + 3) <= 34) {
         line1 += " / " + p.ua;
     }
-    SDL_Rect dev_r{card.x + 14, card.y + 108, card.w - 28, 20};
+    SDL_Rect dev_r{card.x + 14, card.y + 128, card.w - 28, 20};
     draw_text_centered(r, dev_r, line1, 2, white);
 
     std::string line2 = "IP " + p.ip + "   " + std::to_string(p.remaining) + "S";
-    SDL_Rect meta_r{card.x + 14, card.y + 138, card.w - 28, 18};
+    SDL_Rect meta_r{card.x + 14, card.y + 156, card.w - 28, 18};
     draw_text_centered(r, meta_r, line2, 2, dim);
 
-    draw_panel(r, btn_allow, SDL_Color{22, 163, 74, 245}, SDL_Color{134, 239, 172, 255});
-    draw_text_centered(r, btn_allow, "ALLOW", 3, white);
-
-    draw_panel(r, btn_deny, SDL_Color{220, 38, 38, 245}, SDL_Color{252, 165, 165, 255});
-    draw_text_centered(r, btn_deny, "DENY", 3, white);
+    draw_panel(r, btn_cancel, SDL_Color{185, 28, 28, 240}, SDL_Color{252, 165, 165, 255});
+    draw_text_centered(r, btn_cancel, "CANCEL", 2, white);
 
     SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_NONE);
 }
@@ -2351,17 +2347,11 @@ int main(int argc, char** argv) {
 
         PendingPair pending_tap = pair_poller.snapshot();
         if (pending_tap.active) {
-            SDL_Rect card, btn_allow, btn_deny;
-            compute_pair_dialog_rects(out_w, out_h, card, btn_allow, btn_deny);
-            if (point_in_rect(px, py, btn_allow)) {
-                pair_poller.decide(pending_tap.req_id, true);
-                set_toast(state, "VIEWER ALLOWED");
-                hud_last_touch_ms = now_ms;
-                return true;
-            }
-            if (point_in_rect(px, py, btn_deny)) {
+            SDL_Rect card, btn_cancel;
+            compute_pair_dialog_rects(out_w, out_h, card, btn_cancel);
+            if (point_in_rect(px, py, btn_cancel)) {
                 pair_poller.decide(pending_tap.req_id, false);
-                set_toast(state, "VIEWER DENIED");
+                set_toast(state, "PAIR CANCELLED");
                 hud_last_touch_ms = now_ms;
                 return true;
             }

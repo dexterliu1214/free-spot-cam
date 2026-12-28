@@ -20,87 +20,97 @@
   input:focus{border-color:#38bdf8}
   button{width:100%;margin-top:14px;padding:13px;border:0;border-radius:12px;
          background:#0284c7;color:#fff;font-size:16px;font-weight:600;cursor:pointer}
+  button.ok{background:#16a34a}
+  button.sec{background:#334155;margin-top:10px;padding:10px;font-size:14px}
   button:disabled{opacity:.55;cursor:not-allowed}
-  .msg{margin-top:10px;min-height:18px;font-size:13px;color:#f87171;line-height:1.4}
+  .msg{margin-top:10px;min-height:18px;font-size:13px;color:#f87171;line-height:1.4;text-align:center}
   .msg.ok{color:#4ade80}
   .hint{margin-top:10px;font-size:12px;color:#64748b;text-align:center;line-height:1.4}
-  .codeBox{margin-top:14px;padding:16px;border-radius:14px;background:#0f172a;border:1px solid #38bdf8;
-           text-align:center;display:none}
-  .codeBox.show{display:block}
-  .codeBox .lbl{font-size:12px;color:#94a3b8}
-  .codeBox .code{font-size:38px;font-weight:800;letter-spacing:10px;color:#38bdf8;margin:6px 0}
-  .codeBox .timer{font-size:13px;color:#cbd5e1}
+  .verifyBox{margin-top:16px;padding:16px;border-radius:14px;background:#0f172a;border:1px solid #38bdf8;
+             display:none}
+  .verifyBox.show{display:block}
+  .verifyBox .lbl{font-size:13px;color:#cbd5e1;text-align:center;margin-bottom:10px;line-height:1.4}
+  .verifyBox .timer{font-size:12px;color:#38bdf8;text-align:center;margin-top:8px}
+  #codeInput{text-align:center;font-size:32px;font-weight:800;letter-spacing:12px;padding:12px;
+             background:#020617;border-color:#38bdf8}
 </style>
 </head>
 <body>
 <div class="card">
   <h1>FreeSpotCam</h1>
-  <p>向家中的樹莓派觸控螢幕送出觀看申請，核准後將自動加入白名單，往後免驗證直接進入。</p>
+  <p>點擊下方按鈕後，家中的樹莓派螢幕會顯示一組 <b>4 位數驗證碼</b>，輸入正確後即加入白名單。</p>
 
   <label for="devName">裝置名稱（選填，英文／數字尤佳）</label>
   <input id="devName" type="text" maxlength="40" placeholder="例如 My iPhone">
-  <button id="pairBtn" type="button">請求樹莓派允許觀看</button>
-  <div id="codeBox" class="codeBox">
-    <div class="lbl">請在樹莓派螢幕核對代碼並點選「ALLOW」</div>
-    <div id="pairCode" class="code">----</div>
-    <div id="pairTimer" class="timer">等待核准中…</div>
-  </div>
+  <button id="pairBtn" type="button">在樹莓派顯示驗證碼</button>
+
+  <form id="verifyBox" class="verifyBox">
+    <div class="lbl">請查看樹莓派螢幕上的 4 位數驗證碼並輸入：</div>
+    <input id="codeInput" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="4"
+           autocomplete="one-time-code" placeholder="----" required>
+    <button id="verifyBtn" class="ok" type="submit">驗證並加入白名單</button>
+    <button id="retryBtn" class="sec" type="button">重新取得驗證碼</button>
+    <div id="pairTimer" class="timer">剩餘 60 秒</div>
+  </form>
+
   <div id="pairMsg" class="msg"></div>
-  <div class="hint">核准後此瀏覽器將自動記住 365 天，每次開啟自動續期。</div>
+  <div class="hint">通過後此瀏覽器將自動記住 365 天，每次開啟自動續期。</div>
 </div>
 <script>
 const devName = document.getElementById('devName');
 const pairBtn = document.getElementById('pairBtn');
-const codeBox = document.getElementById('codeBox');
-const pairCode = document.getElementById('pairCode');
+const verifyBox = document.getElementById('verifyBox');
+const codeInput = document.getElementById('codeInput');
+const verifyBtn = document.getElementById('verifyBtn');
+const retryBtn = document.getElementById('retryBtn');
 const pairTimer = document.getElementById('pairTimer');
 const pairMsg = document.getElementById('pairMsg');
 
+let reqId = '';
+let claimSecret = '';
 let pollTimer = null;
+
 function stopPoll() {
   if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
 }
 
-async function pollPair(reqId, secret) {
+function resetUI(msgText, isErr) {
+  stopPoll();
+  reqId = '';
+  claimSecret = '';
+  verifyBox.classList.remove('show');
+  pairBtn.disabled = false;
+  verifyBtn.disabled = false;
+  codeInput.value = '';
+  pairMsg.className = isErr ? 'msg' : 'msg ok';
+  pairMsg.textContent = msgText || '';
+}
+
+async function pollStatus() {
+  if (!reqId || !claimSecret) return;
   try {
     const r = await fetch('/api/pair/poll', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({req_id: reqId, claim_secret: secret})
+      body: JSON.stringify({req_id: reqId, claim_secret: claimSecret})
     });
     const d = await r.json().catch(() => ({}));
-    if (d.status === 'approved') {
-      stopPoll();
-      pairMsg.className = 'msg ok';
-      pairMsg.textContent = '已獲允許並加入白名單！正在進入畫面…';
-      pairTimer.textContent = '核准成功';
-      location.replace('/');
-      return;
-    }
     if (d.status === 'denied') {
-      stopPoll();
-      codeBox.classList.remove('show');
-      pairBtn.disabled = false;
-      pairMsg.className = 'msg';
-      pairMsg.textContent = '樹莓派端已拒絕此觀看請求。';
+      resetUI('樹莓派端已取消此配對請求。', true);
       return;
     }
     if (d.status === 'expired' || !d.ok) {
-      stopPoll();
-      codeBox.classList.remove('show');
-      pairBtn.disabled = false;
-      pairMsg.className = 'msg';
-      pairMsg.textContent = '申請已逾時，請重新點擊請求。';
+      resetUI('驗證碼已逾時，請重新取得。', true);
       return;
     }
-    pairTimer.textContent = `等待核准中… 剩餘 ${d.remaining || 0} 秒`;
-    pollTimer = setTimeout(() => pollPair(reqId, secret), 1200);
-  } catch (e) {
-    pollTimer = setTimeout(() => pollPair(reqId, secret), 2000);
+    pairTimer.textContent = `剩餘 ${d.remaining || 0} 秒`;
+    pollTimer = setTimeout(pollStatus, 2000);
+  } catch (_) {
+    pollTimer = setTimeout(pollStatus, 2500);
   }
 }
 
-pairBtn.addEventListener('click', async () => {
+async function requestCode() {
   stopPoll();
   pairBtn.disabled = true;
   pairMsg.className = 'msg';
@@ -117,13 +127,66 @@ pairBtn.addEventListener('click', async () => {
       pairMsg.textContent = d.error || '無法送出請求';
       return;
     }
-    pairCode.textContent = d.code;
-    pairTimer.textContent = `等待核准中… 剩餘 ${d.expires_in} 秒`;
-    codeBox.classList.add('show');
-    pollPair(d.req_id, d.claim_secret);
+    reqId = d.req_id;
+    claimSecret = d.claim_secret;
+    codeInput.value = '';
+    verifyBtn.disabled = false;
+    pairTimer.textContent = `剩餘 ${d.expires_in} 秒`;
+    verifyBox.classList.add('show');
+    codeInput.focus();
+    pollTimer = setTimeout(pollStatus, 1500);
   } catch (e) {
     pairBtn.disabled = false;
     pairMsg.textContent = '連線錯誤：' + e.message;
+  }
+}
+
+pairBtn.addEventListener('click', requestCode);
+retryBtn.addEventListener('click', requestCode);
+
+codeInput.addEventListener('input', () => {
+  codeInput.value = codeInput.value.replace(/\D/g, '').slice(0, 4);
+});
+
+verifyBox.addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  if (!reqId || !claimSecret) return;
+  const code = codeInput.value.trim();
+  if (code.length !== 4) {
+    pairMsg.className = 'msg';
+    pairMsg.textContent = '請輸入 4 位數驗證碼';
+    codeInput.focus();
+    return;
+  }
+  verifyBtn.disabled = true;
+  pairMsg.textContent = '';
+  try {
+    const r = await fetch('/api/pair/verify', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({req_id: reqId, claim_secret: claimSecret, code})
+    });
+    const d = await r.json().catch(() => ({}));
+    if (r.ok && d.ok && d.status === 'approved') {
+      stopPoll();
+      pairMsg.className = 'msg ok';
+      pairMsg.textContent = '驗證成功！已加入白名單，正在進入畫面…';
+      location.replace('/');
+      return;
+    }
+    if (d.status === 'locked' || d.status === 'expired' || d.status === 'denied') {
+      resetUI(d.error || '驗證失敗，請重新取得驗證碼', true);
+      return;
+    }
+    pairMsg.className = 'msg';
+    pairMsg.textContent = d.error || '驗證碼錯誤';
+    codeInput.value = '';
+    codeInput.focus();
+    verifyBtn.disabled = false;
+  } catch (e) {
+    pairMsg.className = 'msg';
+    pairMsg.textContent = '連線錯誤：' + e.message;
+    verifyBtn.disabled = false;
   }
 });
 </script>

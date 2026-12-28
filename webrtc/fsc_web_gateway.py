@@ -220,14 +220,15 @@ class PairingManager:
                 "created_at": now,
                 "expires_at": now + PAIR_TTL_SEC,
                 "status": "pending",
+                "attempts": 0,
                 "issued_cookie": None,
                 "device_id": None,
             }
+            # Security: NEVER return `code` to the web client; it is displayed only on the Pi touchscreen.
             return True, {
                 "ok": True,
                 "req_id": req_id,
                 "claim_secret": claim_secret,
-                "code": code,
                 "expires_in": PAIR_TTL_SEC,
             }
 
@@ -269,6 +270,38 @@ class PairingManager:
                 print(f"[pair] Denied request {req_id} ({r['name']} / {r['ip']})", flush=True)
             return True, r["status"]
 
+    def verify_code(self, req_id: str, claim_secret: str, code: str) -> Tuple[int, dict, Optional[str]]:
+        now = time.time()
+        clean_code = "".join(ch for ch in (code or "") if ch.isdigit())
+        with self.lock:
+            self._cleanup_locked()
+            r = self.requests.get(req_id)
+            if not r or not hmac.compare_digest(claim_secret or "", r["claim_secret"]):
+                return 401, {"ok": False, "status": "expired", "error": "驗證碼已逾時，請重新取得"}, None
+            if r["status"] == "denied":
+                del self.requests[req_id]
+                return 403, {"ok": False, "status": "denied", "error": "樹莓派端已取消此請求"}, None
+            if r["status"] != "pending" or now >= r["expires_at"]:
+                self.requests.pop(req_id, None)
+                return 401, {"ok": False, "status": "expired", "error": "驗證碼已逾時，請重新取得"}, None
+            if len(clean_code) != 4 or not hmac.compare_digest(clean_code, r["code"]):
+                r["attempts"] = int(r.get("attempts", 0)) + 1
+                left = 3 - r["attempts"]
+                if left <= 0:
+                    del self.requests[req_id]
+                    print(f"[pair] Locked request {req_id} after 3 wrong codes ({r['ip']})", flush=True)
+                    return 401, {"ok": False, "status": "locked", "error": "錯誤次數過多，請重新取得驗證碼"}, None
+                return 401, {
+                    "ok": False,
+                    "status": "wrong_code",
+                    "remaining_attempts": left,
+                    "error": f"驗證碼錯誤（剩餘 {left} 次機會）",
+                }, None
+            dev_id, cookie_val = self.devices.approve(r["name"], r["ua"], r["ip"])
+            del self.requests[req_id]
+            print(f"[pair] Verified & approved device {dev_id} ({r['name']} / {r['ip']})", flush=True)
+            return 200, {"ok": True, "status": "approved"}, cookie_val
+
     def poll(self, req_id: str, claim_secret: str) -> Tuple[dict, Optional[str]]:
         now = time.time()
         with self.lock:
@@ -277,13 +310,6 @@ class PairingManager:
             if not r or not hmac.compare_digest(claim_secret or "", r["claim_secret"]):
                 return {"ok": False, "status": "expired"}, None
             st = r["status"]
-            if st == "approved":
-                cookie_val = r.get("issued_cookie")
-                r["issued_cookie"] = None  # One-time delivery
-                del self.requests[req_id]
-                if not cookie_val:
-                    return {"ok": False, "status": "expired"}, None
-                return {"ok": True, "status": "approved"}, cookie_val
             if st in ("denied", "expired"):
                 del self.requests[req_id]
                 return {"ok": True, "status": st}, None
@@ -746,6 +772,24 @@ class WebGateway:
                     await send_json(writer, {"ok": False, **res}, code, "Too Many Requests")
                     return
                 await send_json(writer, res)
+                return
+
+            if method == "POST" and path == "/api/pair/verify":
+                try:
+                    d = json.loads(body.decode("utf-8") or "{}")
+                except Exception:
+                    await send_json(writer, {"ok": False, "error": "Invalid JSON"}, 400, "Bad Request")
+                    return
+                http_st, res, issued_cookie = self.pairing.verify_code(
+                    str(d.get("req_id", "")),
+                    str(d.get("claim_secret", "")),
+                    str(d.get("code", "")),
+                )
+                extra = []
+                if issued_cookie:
+                    extra.append(("Set-Cookie", make_cookie(DEVICE_COOKIE_NAME, issued_cookie, is_https, DEVICE_TTL_SEC)))
+                reason = "OK" if http_st == 200 else ("Forbidden" if http_st == 403 else "Unauthorized")
+                await send_json(writer, res, http_st, reason, extra)
                 return
 
             if method == "POST" and path == "/api/pair/poll":
