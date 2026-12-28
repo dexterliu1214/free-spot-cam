@@ -29,6 +29,7 @@ __pycache__/
 webrtc/bin/
 webrtc/fsc_owsp_feed
 webrtc/web_auth.json
+webrtc/approved_devices.json
 webrtc/*.log
 webrtc/*.pid
 webrtc/tunnel_url.txt

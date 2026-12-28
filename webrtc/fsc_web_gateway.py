@@ -28,20 +28,279 @@ from typing import Dict, List, Optional, Tuple
 
 PBKDF2_ITERATIONS = 200_000
 SESSION_COOKIE_NAME = "fsc_session"
+DEVICE_COOKIE_NAME = "fsc_device"
 SESSION_TTL_SEC = 365 * 24 * 3600
 RATE_LIMIT_MAX_FAILS = 8
 RATE_LIMIT_WINDOW_SEC = 300
+PAIR_TTL_SEC = 60
+PAIR_MAX_PENDING = 5
+PAIR_RATE_LIMIT_MAX = 4
+PAIR_RATE_LIMIT_WINDOW_SEC = 600
 
 
-def make_session_cookie(token: str, is_https: bool, ttl: int) -> str:
+def make_cookie(name: str, value: str, is_https: bool, ttl: int) -> str:
     expires = email.utils.formatdate(time.time() + ttl, usegmt=True) if ttl > 0 else "Thu, 01 Jan 1970 00:00:00 GMT"
-    cookie = (
-        f"{SESSION_COOKIE_NAME}={token}; HttpOnly; Path=/; SameSite=Lax; "
-        f"Max-Age={ttl}; Expires={expires}"
-    )
+    cookie = f"{name}={value}; HttpOnly; Path=/; SameSite=Lax; Max-Age={ttl}; Expires={expires}"
     if is_https:
         cookie += "; Secure"
     return cookie
+
+
+def make_session_cookie(token: str, is_https: bool, ttl: int) -> str:
+    return make_cookie(SESSION_COOKIE_NAME, token, is_https, ttl)
+
+
+def summarize_ua(ua: str) -> str:
+    u = (ua or "").lower()
+    os_name = "BROWSER"
+    if "iphone" in u:
+        os_name = "IPHONE"
+    elif "ipad" in u:
+        os_name = "IPAD"
+    elif "android" in u:
+        os_name = "ANDROID"
+    elif "mac os x" in u or "macintosh" in u:
+        os_name = "MAC"
+    elif "windows" in u:
+        os_name = "WINDOWS"
+    elif "linux" in u:
+        os_name = "LINUX"
+
+    browser = ""
+    if "edg/" in u or "edgios/" in u:
+        browser = "EDGE"
+    elif "crios/" in u or ("chrome/" in u and "edg/" not in u):
+        browser = "CHROME"
+    elif "fxios/" in u or "firefox/" in u:
+        browser = "FIREFOX"
+    elif "safari/" in u and "chrome/" not in u:
+        browser = "SAFARI"
+    return f"{os_name} / {browser}" if browser else os_name
+
+
+def sanitize_ascii_label(text: str, fallback: str) -> str:
+    cleaned = "".join(ch if 32 <= ord(ch) < 127 else " " for ch in (text or ""))
+    cleaned = " ".join(cleaned.split()).strip()
+    if not cleaned:
+        return fallback[:24].upper()
+    return cleaned[:24].upper()
+
+
+class DeviceWhitelistStore:
+    def __init__(self, path: Path):
+        self.path = path
+        self.lock = threading.Lock()
+        self.devices: Dict[str, dict] = {}
+        self.dirty = False
+        self.last_save = 0.0
+        self._load()
+
+    def _load(self) -> None:
+        if not self.path.exists():
+            return
+        try:
+            data = json.loads(self.path.read_text("utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("devices"), dict):
+                self.devices = data["devices"]
+        except Exception as exc:
+            print(f"[devices] Failed reading {self.path}: {exc}", file=sys.stderr, flush=True)
+
+    def _save_locked(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps({"devices": self.devices}, ensure_ascii=False, indent=2) + "\n"
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(payload, "utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, self.path)
+        self.dirty = False
+        self.last_save = time.time()
+
+    def approve(self, name: str, ua_summary: str, client_ip: str) -> Tuple[str, str]:
+        device_id = secrets.token_hex(8)
+        secret_hex = secrets.token_hex(32)
+        token_hash = hashlib.sha256(secret_hex.encode("ascii")).hexdigest()
+        now_iso = time.strftime("%Y-%m-%d %H:%M:%S")
+        with self.lock:
+            self.devices[device_id] = {
+                "device_id": device_id,
+                "token_hash": token_hash,
+                "name": (name or "").strip()[:48] or ua_summary,
+                "ua_summary": ua_summary,
+                "approved_at": now_iso,
+                "last_seen": now_iso,
+                "last_ip": client_ip,
+            }
+            self._save_locked()
+        return device_id, f"{device_id}.{secret_hex}"
+
+    def verify_cookie(self, cookie_val: str, client_ip: str) -> Optional[str]:
+        if not cookie_val or "." not in cookie_val:
+            return None
+        device_id, secret_hex = cookie_val.split(".", 1)
+        if not device_id or not secret_hex:
+            return None
+        cand_hash = hashlib.sha256(secret_hex.encode("ascii")).hexdigest()
+        with self.lock:
+            entry = self.devices.get(device_id)
+            if not entry:
+                return None
+            if not hmac.compare_digest(cand_hash, str(entry.get("token_hash", ""))):
+                return None
+            entry["last_seen"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            if client_ip and entry.get("last_ip") != client_ip:
+                entry["last_ip"] = client_ip
+                self.dirty = True
+            elif time.time() - self.last_save > 300:
+                self.dirty = True
+            if self.dirty and time.time() - self.last_save > 10:
+                self._save_locked()
+            return device_id
+
+    def list_devices(self, current_device_id: Optional[str] = None) -> List[dict]:
+        with self.lock:
+            out = []
+            for dev_id, entry in self.devices.items():
+                out.append(
+                    {
+                        "device_id": dev_id,
+                        "name": entry.get("name", ""),
+                        "ua_summary": entry.get("ua_summary", ""),
+                        "approved_at": entry.get("approved_at", ""),
+                        "last_seen": entry.get("last_seen", ""),
+                        "last_ip": entry.get("last_ip", ""),
+                        "current": (dev_id == current_device_id),
+                    }
+                )
+            out.sort(key=lambda x: x.get("approved_at", ""), reverse=True)
+            return out
+
+    def revoke(self, device_id: str) -> bool:
+        with self.lock:
+            if device_id in self.devices:
+                del self.devices[device_id]
+                self._save_locked()
+                return True
+            return False
+
+
+class PairingManager:
+    def __init__(self, devices: DeviceWhitelistStore):
+        self.devices = devices
+        self.lock = threading.Lock()
+        self.requests: Dict[str, dict] = {}
+        self.ip_hist: Dict[str, List[float]] = {}
+
+    def _cleanup_locked(self) -> None:
+        now = time.time()
+        expired = [rid for rid, r in self.requests.items() if now > r["expires_at"] + 30]
+        for rid in expired:
+            del self.requests[rid]
+        for rid, r in self.requests.items():
+            if r["status"] == "pending" and now >= r["expires_at"]:
+                r["status"] = "expired"
+
+    def create_request(self, name: str, ua: str, client_ip: str) -> Tuple[bool, dict]:
+        now = time.time()
+        ua_sum = summarize_ua(ua)
+        clean_name = " ".join((name or "").split()).strip()[:48]
+        ascii_label = sanitize_ascii_label(clean_name, ua_sum)
+        with self.lock:
+            self._cleanup_locked()
+            hist = [t for t in self.ip_hist.get(client_ip, []) if now - t < PAIR_RATE_LIMIT_WINDOW_SEC]
+            if len(hist) >= PAIR_RATE_LIMIT_MAX:
+                self.ip_hist[client_ip] = hist
+                return False, {"error": "請求過於頻繁，請稍後再試", "status_code": 429}
+            pending_cnt = sum(1 for r in self.requests.values() if r["status"] == "pending")
+            if pending_cnt >= PAIR_MAX_PENDING:
+                return False, {"error": "目前等待核准的裝置過多，請稍後再試", "status_code": 429}
+            hist.append(now)
+            self.ip_hist[client_ip] = hist
+            req_id = secrets.token_hex(8)
+            claim_secret = secrets.token_hex(16)
+            code = f"{secrets.randbelow(10000):04d}"
+            self.requests[req_id] = {
+                "req_id": req_id,
+                "claim_secret": claim_secret,
+                "code": code,
+                "name": clean_name or ua_sum,
+                "label": ascii_label,
+                "ua": ua_sum,
+                "ip": client_ip,
+                "created_at": now,
+                "expires_at": now + PAIR_TTL_SEC,
+                "status": "pending",
+                "issued_cookie": None,
+                "device_id": None,
+            }
+            return True, {
+                "ok": True,
+                "req_id": req_id,
+                "claim_secret": claim_secret,
+                "code": code,
+                "expires_in": PAIR_TTL_SEC,
+            }
+
+    def get_oldest_pending(self) -> dict:
+        now = time.time()
+        with self.lock:
+            self._cleanup_locked()
+            pend = [r for r in self.requests.values() if r["status"] == "pending" and now < r["expires_at"]]
+            if not pend:
+                return {"has_pending": False}
+            pend.sort(key=lambda r: r["created_at"])
+            r = pend[0]
+            return {
+                "has_pending": True,
+                "req_id": r["req_id"],
+                "code": r["code"],
+                "label": r["label"],
+                "ua": r["ua"],
+                "ip": r["ip"],
+                "remaining": max(1, int(round(r["expires_at"] - now))),
+            }
+
+    def decide(self, req_id: str, allow: bool) -> Tuple[bool, str]:
+        with self.lock:
+            self._cleanup_locked()
+            r = self.requests.get(req_id)
+            if not r:
+                return False, "not_found"
+            if r["status"] != "pending":
+                return False, r["status"]
+            if allow:
+                r["status"] = "approved"
+                dev_id, cookie_val = self.devices.approve(r["name"], r["ua"], r["ip"])
+                r["device_id"] = dev_id
+                r["issued_cookie"] = cookie_val
+                print(f"[pair] Approved device {dev_id} ({r['name']} / {r['ip']})", flush=True)
+            else:
+                r["status"] = "denied"
+                print(f"[pair] Denied request {req_id} ({r['name']} / {r['ip']})", flush=True)
+            return True, r["status"]
+
+    def poll(self, req_id: str, claim_secret: str) -> Tuple[dict, Optional[str]]:
+        now = time.time()
+        with self.lock:
+            self._cleanup_locked()
+            r = self.requests.get(req_id)
+            if not r or not hmac.compare_digest(claim_secret or "", r["claim_secret"]):
+                return {"ok": False, "status": "expired"}, None
+            st = r["status"]
+            if st == "approved":
+                cookie_val = r.get("issued_cookie")
+                r["issued_cookie"] = None  # One-time delivery
+                del self.requests[req_id]
+                if not cookie_val:
+                    return {"ok": False, "status": "expired"}, None
+                return {"ok": True, "status": "approved"}, cookie_val
+            if st in ("denied", "expired"):
+                del self.requests[req_id]
+                return {"ok": True, "status": st}, None
+            return {
+                "ok": True,
+                "status": "pending",
+                "remaining": max(0, int(round(r["expires_at"] - now))),
+            }, None
 
 
 def generate_password(length: int = 12) -> str:
@@ -369,7 +628,7 @@ def parse_http_headers(raw: bytes) -> Tuple[str, str, Dict[str, str]]:
     return method, target, headers
 
 
-def get_session_token(headers: Dict[str, str]) -> str:
+def get_cookie_value(headers: Dict[str, str], name: str) -> str:
     cookie_hdr = headers.get("cookie", "")
     if not cookie_hdr:
         return ""
@@ -378,8 +637,18 @@ def get_session_token(headers: Dict[str, str]) -> str:
         c.load(cookie_hdr)
     except Exception:
         return ""
-    m = c.get(SESSION_COOKIE_NAME)
+    m = c.get(name)
     return m.value if m else ""
+
+
+def is_direct_localhost(headers: Dict[str, str], peername) -> bool:
+    ip = peername[0] if (isinstance(peername, tuple) and peername) else ""
+    if ip not in ("127.0.0.1", "::1"):
+        return False
+    for proxy_hdr in ("x-forwarded-for", "cf-connecting-ip", "tailscale-funnel-request", "forwarded", "x-real-ip"):
+        if headers.get(proxy_hdr):
+            return False
+    return True
 
 
 def get_client_ip(headers: Dict[str, str], peername) -> str:
@@ -465,12 +734,16 @@ class WebGateway:
         go2rtc_port: int,
         web_dir: Path,
         auth: AuthStore,
+        devices: DeviceWhitelistStore,
+        pairing: PairingManager,
         ptz: SpotCamCloudPtz,
     ):
         self.go2rtc_host = go2rtc_host
         self.go2rtc_port = go2rtc_port
         self.web_dir = web_dir
         self.auth = auth
+        self.devices = devices
+        self.pairing = pairing
         self.ptz = ptz
 
     async def proxy_raw(
@@ -561,11 +834,64 @@ class WebGateway:
             headers.get("x-forwarded-proto", "").lower() == "https"
             or bool(headers.get("tailscale-funnel-request"))
         )
-        cookie_token = get_session_token(headers)
-        authed = self.auth.verify_token(cookie_token)
         client_ip = get_client_ip(headers, peer)
+        session_cookie = get_cookie_value(headers, SESSION_COOKIE_NAME)
+        device_cookie = get_cookie_value(headers, DEVICE_COOKIE_NAME)
+        authed_device_id = self.devices.verify_cookie(device_cookie, client_ip)
+        authed_session = self.auth.verify_token(session_cookie)
+        authed = bool(authed_device_id) or authed_session
 
         try:
+            # --- Localhost-only internal routes for Pi touchscreen approval dialog ---
+            if path.startswith("/internal/"):
+                if not is_direct_localhost(headers, peer):
+                    await send_json(writer, {"ok": False, "error": "Forbidden"}, 403, "Forbidden")
+                    return
+                if method == "GET" and path == "/internal/pending":
+                    await send_json(writer, self.pairing.get_oldest_pending())
+                    return
+                if method == "POST" and path == "/internal/decide":
+                    try:
+                        d = json.loads(body.decode("utf-8") or "{}")
+                    except Exception:
+                        await send_json(writer, {"ok": False, "error": "Invalid JSON"}, 400, "Bad Request")
+                        return
+                    req_id = str(d.get("req_id", ""))
+                    allow = bool(d.get("allow", False))
+                    ok, st = self.pairing.decide(req_id, allow)
+                    await send_json(writer, {"ok": ok, "status": st}, 200 if ok else 404, "OK" if ok else "Not Found")
+                    return
+                await send_json(writer, {"ok": False, "error": "Not found"}, 404, "Not Found")
+                return
+
+            # --- Public pairing routes ---
+            if method == "POST" and path == "/api/pair/request":
+                try:
+                    d = json.loads(body.decode("utf-8") or "{}")
+                except Exception:
+                    d = {}
+                name = str(d.get("name", ""))
+                ok, res = self.pairing.create_request(name, headers.get("user-agent", ""), client_ip)
+                if not ok:
+                    code = int(res.pop("status_code", 429))
+                    await send_json(writer, {"ok": False, **res}, code, "Too Many Requests")
+                    return
+                await send_json(writer, res)
+                return
+
+            if method == "POST" and path == "/api/pair/poll":
+                try:
+                    d = json.loads(body.decode("utf-8") or "{}")
+                except Exception:
+                    await send_json(writer, {"ok": False, "error": "Invalid JSON"}, 400, "Bad Request")
+                    return
+                res, issued_cookie = self.pairing.poll(str(d.get("req_id", "")), str(d.get("claim_secret", "")))
+                extra = []
+                if issued_cookie:
+                    extra.append(("Set-Cookie", make_cookie(DEVICE_COOKIE_NAME, issued_cookie, is_https, SESSION_TTL_SEC)))
+                await send_json(writer, res, 200, "OK", extra)
+                return
+
             # --- Public routes ---
             if method == "GET" and path == "/login":
                 if authed:
@@ -601,8 +927,11 @@ class WebGateway:
                 return
 
             if method == "POST" and path == "/logout":
-                cookie = make_session_cookie("", is_https, 0)
-                await send_json(writer, {"ok": True}, 200, "OK", [("Set-Cookie", cookie)])
+                hdrs = [
+                    ("Set-Cookie", make_session_cookie("", is_https, 0)),
+                    ("Set-Cookie", make_cookie(DEVICE_COOKIE_NAME, "", is_https, 0)),
+                ]
+                await send_json(writer, {"ok": True}, 200, "OK", hdrs)
                 return
 
             if method == "GET" and path == "/health":
@@ -620,8 +949,27 @@ class WebGateway:
             # --- Authenticated Web UI (sliding 365-day cookie refresh) ---
             if method == "GET" and (path == "/" or path == "/index.html"):
                 html = (self.web_dir / "index.html").read_bytes()
-                refreshed = make_session_cookie(self.auth.make_token(), is_https, SESSION_TTL_SEC)
-                await send_response(writer, 200, "OK", "text/html; charset=utf-8", html, [("Set-Cookie", refreshed)])
+                extra = []
+                if authed_device_id:
+                    extra.append(("Set-Cookie", make_cookie(DEVICE_COOKIE_NAME, device_cookie, is_https, SESSION_TTL_SEC)))
+                elif authed_session:
+                    extra.append(("Set-Cookie", make_session_cookie(self.auth.make_token(), is_https, SESSION_TTL_SEC)))
+                await send_response(writer, 200, "OK", "text/html; charset=utf-8", html, extra)
+                return
+
+            # --- Device Whitelist Management ---
+            if method == "GET" and path == "/api/devices":
+                await send_json(writer, {"ok": True, "devices": self.devices.list_devices(authed_device_id)})
+                return
+
+            if method == "POST" and path == "/api/devices/revoke":
+                try:
+                    d = json.loads(body.decode("utf-8") or "{}")
+                except Exception:
+                    await send_json(writer, {"ok": False, "error": "Invalid JSON"}, 400, "Bad Request")
+                    return
+                ok = self.devices.revoke(str(d.get("device_id", "")))
+                await send_json(writer, {"ok": ok}, 200 if ok else 404, "OK" if ok else "Not Found")
                 return
 
             # --- Info & PTZ APIs ---
@@ -707,9 +1055,11 @@ async def run_server(args: argparse.Namespace) -> None:
         return
 
     g_host, g_port_s = args.go2rtc.rsplit(":", 1)
+    devices = DeviceWhitelistStore(Path(args.devices_file))
+    pairing = PairingManager(devices)
     ptz = SpotCamCloudPtz(Path(args.config), Path(args.cloud_auth))
     web_dir = Path(__file__).resolve().parent / "web"
-    gw = WebGateway(g_host, int(g_port_s), web_dir, auth, ptz)
+    gw = WebGateway(g_host, int(g_port_s), web_dir, auth, devices, pairing, ptz)
 
     server = await asyncio.start_server(gw.handle_client, args.host, args.port, limit=131072)
     addrs = ", ".join(str(s.getsockname()) for s in server.sockets)
@@ -728,6 +1078,7 @@ def main() -> None:
     parser.add_argument("--config", default=str(root_dir / "config.json"))
     parser.add_argument("--cloud-auth", default=str(root_dir / "cloud_auth.json"))
     parser.add_argument("--auth-file", default=str(base_dir / "web_auth.json"))
+    parser.add_argument("--devices-file", default=str(base_dir / "approved_devices.json"))
     parser.add_argument("--set-password", default=None, help="Set login password and exit")
     args = parser.parse_args()
     try:

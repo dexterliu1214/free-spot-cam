@@ -1775,6 +1775,214 @@ void draw_hud_overlay(SDL_Renderer* r, const HudLayout& l, const IconSet& icons,
 
 } // namespace
 
+// MARK: - Web Viewer Pairing Approval Dialog (polls local gateway 127.0.0.1:8088)
+
+struct PendingPair {
+    bool active = false;
+    std::string req_id;
+    std::string code;
+    std::string label;
+    std::string ua;
+    std::string ip;
+    int remaining = 0;
+};
+
+static std::string simple_json_str(const std::string& json, const std::string& key) {
+    std::string pat = "\"" + key + "\"";
+    size_t pos = json.find(pat);
+    if (pos == std::string::npos) return "";
+    pos = json.find(':', pos + pat.size());
+    if (pos == std::string::npos) return "";
+    while (pos + 1 < json.size() && (json[pos + 1] == ' ' || json[pos + 1] == '\t')) ++pos;
+    if (pos + 1 >= json.size() || json[pos + 1] != '"') return "";
+    size_t start = pos + 2;
+    std::string out;
+    for (size_t i = start; i < json.size(); ++i) {
+        char c = json[i];
+        if (c == '\\' && i + 1 < json.size()) {
+            out.push_back(json[++i]);
+        } else if (c == '"') {
+            break;
+        } else {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+static int simple_json_int(const std::string& json, const std::string& key, int def = 0) {
+    std::string pat = "\"" + key + "\"";
+    size_t pos = json.find(pat);
+    if (pos == std::string::npos) return def;
+    pos = json.find(':', pos + pat.size());
+    if (pos == std::string::npos) return def;
+    while (pos + 1 < json.size() && (json[pos + 1] == ' ' || json[pos + 1] == '\t')) ++pos;
+    return std::atoi(json.c_str() + pos + 1);
+}
+
+static std::string local_http_request(int port, const std::string& method, const std::string& path, const std::string& body) {
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return "";
+    struct timeval tv {1, 0};
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    struct sockaddr_in addr {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (::connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
+        ::close(fd);
+        return "";
+    }
+    std::ostringstream req;
+    req << method << " " << path << " HTTP/1.1\r\n"
+        << "Host: 127.0.0.1:" << port << "\r\n"
+        << "Connection: close\r\n";
+    if (!body.empty()) {
+        req << "Content-Type: application/json\r\n"
+            << "Content-Length: " << body.size() << "\r\n";
+    }
+    req << "\r\n" << body;
+    std::string s = req.str();
+    size_t off = 0;
+    while (off < s.size()) {
+        ssize_t n = ::send(fd, s.data() + off, s.size() - off, MSG_NOSIGNAL);
+        if (n <= 0) { ::close(fd); return ""; }
+        off += static_cast<size_t>(n);
+    }
+    std::string resp;
+    char buf[1024];
+    while (resp.size() < 16384) {
+        ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        resp.append(buf, static_cast<size_t>(n));
+    }
+    ::close(fd);
+    size_t sep = resp.find("\r\n\r\n");
+    return (sep == std::string::npos) ? "" : resp.substr(sep + 4);
+}
+
+class PairApprovalPoller {
+public:
+    explicit PairApprovalPoller(int port = 8088) : port_(port) {}
+    ~PairApprovalPoller() { stop(); }
+
+    void start() {
+        stop_flag_.store(false);
+        if (!worker_.joinable()) {
+            worker_ = std::thread(&PairApprovalPoller::loop, this);
+        }
+    }
+
+    void stop() {
+        stop_flag_.store(true);
+        if (worker_.joinable()) worker_.join();
+    }
+
+    PendingPair snapshot() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return cur_;
+    }
+
+    void decide(const std::string& req_id, bool allow) {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (cur_.req_id == req_id) cur_ = PendingPair{};
+        }
+        int p = port_;
+        std::thread([p, req_id, allow]() {
+            std::string body = std::string("{\"req_id\":\"") + req_id + "\",\"allow\":" + (allow ? "true" : "false") + "}";
+            local_http_request(p, "POST", "/internal/decide", body);
+        }).detach();
+    }
+
+private:
+    void loop() {
+        while (!stop_flag_.load()) {
+            std::string json = local_http_request(port_, "GET", "/internal/pending", "");
+            PendingPair next;
+            if (!json.empty() &&
+                (json.find("\"has_pending\": true") != std::string::npos ||
+                 json.find("\"has_pending\":true") != std::string::npos)) {
+                next.active = true;
+                next.req_id = simple_json_str(json, "req_id");
+                next.code = simple_json_str(json, "code");
+                next.label = simple_json_str(json, "label");
+                next.ua = simple_json_str(json, "ua");
+                next.ip = simple_json_str(json, "ip");
+                next.remaining = simple_json_int(json, "remaining", 60);
+                if (next.req_id.empty()) next.active = false;
+            }
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                cur_ = next;
+            }
+            for (int i = 0; i < 10 && !stop_flag_.load(); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+        }
+    }
+
+    int port_;
+    std::atomic<bool> stop_flag_{false};
+    mutable std::mutex mu_;
+    PendingPair cur_;
+    std::thread worker_;
+};
+
+static void compute_pair_dialog_rects(int out_w, int out_h, SDL_Rect& card, SDL_Rect& btn_allow, SDL_Rect& btn_deny) {
+    int cw = std::min(out_w - 32, 460);
+    int ch = std::min(out_h - 32, 270);
+    card = SDL_Rect{(out_w - cw) / 2, (out_h - ch) / 2, cw, ch};
+    int bw = (cw - 56) / 2;
+    int bh = 58;
+    int by = card.y + ch - bh - 20;
+    btn_allow = SDL_Rect{card.x + 20, by, bw, bh};
+    btn_deny  = SDL_Rect{card.x + 20 + bw + 16, by, bw, bh};
+}
+
+static void draw_pair_approval_overlay(SDL_Renderer* r, int out_w, int out_h, const PendingPair& p) {
+    SDL_Rect card, btn_allow, btn_deny;
+    compute_pair_dialog_rects(out_w, out_h, card, btn_allow, btn_deny);
+
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(r, 0, 0, 0, 155);
+    SDL_Rect full{0, 0, out_w, out_h};
+    SDL_RenderFillRect(r, &full);
+
+    draw_panel(r, card, SDL_Color{15, 23, 36, 245}, SDL_Color{56, 189, 248, 255});
+
+    SDL_Color white{248, 250, 252, 255};
+    SDL_Color accent{125, 211, 252, 255};
+    SDL_Color dim{185, 198, 216, 255};
+
+    SDL_Rect title_r{card.x + 16, card.y + 16, card.w - 32, 26};
+    draw_text_centered(r, title_r, "ALLOW WEB VIEWER?", 2, accent);
+
+    SDL_Rect code_box{card.x + 60, card.y + 48, card.w - 120, 48};
+    draw_panel(r, code_box, SDL_Color{8, 13, 22, 245}, SDL_Color{56, 189, 248, 220});
+    draw_text_centered(r, code_box, "CODE " + p.code, 3, white);
+
+    std::string line1 = p.label.empty() ? p.ua : p.label;
+    if (!p.ua.empty() && line1 != p.ua && (line1.size() + p.ua.size() + 3) <= 34) {
+        line1 += " / " + p.ua;
+    }
+    SDL_Rect dev_r{card.x + 14, card.y + 108, card.w - 28, 20};
+    draw_text_centered(r, dev_r, line1, 2, white);
+
+    std::string line2 = "IP " + p.ip + "   " + std::to_string(p.remaining) + "S";
+    SDL_Rect meta_r{card.x + 14, card.y + 138, card.w - 28, 18};
+    draw_text_centered(r, meta_r, line2, 2, dim);
+
+    draw_panel(r, btn_allow, SDL_Color{22, 163, 74, 245}, SDL_Color{134, 239, 172, 255});
+    draw_text_centered(r, btn_allow, "ALLOW", 3, white);
+
+    draw_panel(r, btn_deny, SDL_Color{220, 38, 38, 245}, SDL_Color{252, 165, 165, 255});
+    draw_text_centered(r, btn_deny, "DENY", 3, white);
+
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_NONE);
+}
+
 int main(int argc, char** argv) {
     fsc_global_init();
     av_log_set_level(AV_LOG_WARNING);
@@ -1926,6 +2134,10 @@ int main(int argc, char** argv) {
     if (!opts.cloud_auth.enabled || opts.core_cfg.sn[0] == '\0' || opts.setup_open) {
         web_setup.start();
     }
+
+    PairApprovalPoller pair_poller(8088);
+    pair_poller.start();
+    std::string last_pair_key;
 
     std::mutex update_mu;
     FscUpdateInfo update_info {};
@@ -2136,6 +2348,26 @@ int main(int argc, char** argv) {
         const Uint64 now_ms = SDL_GetTicks64();
         int out_w = 0, out_h = 0;
         SDL_GetRendererOutputSize(renderer, &out_w, &out_h);
+
+        PendingPair pending_tap = pair_poller.snapshot();
+        if (pending_tap.active) {
+            SDL_Rect card, btn_allow, btn_deny;
+            compute_pair_dialog_rects(out_w, out_h, card, btn_allow, btn_deny);
+            if (point_in_rect(px, py, btn_allow)) {
+                pair_poller.decide(pending_tap.req_id, true);
+                set_toast(state, "VIEWER ALLOWED");
+                hud_last_touch_ms = now_ms;
+                return true;
+            }
+            if (point_in_rect(px, py, btn_deny)) {
+                pair_poller.decide(pending_tap.req_id, false);
+                set_toast(state, "VIEWER DENIED");
+                hud_last_touch_ms = now_ms;
+                return true;
+            }
+            return true;
+        }
+
         HudLayout layout = compute_hud_layout(out_w, out_h, has_ptz);
 
         if (!hud_visible) {
@@ -2427,6 +2659,14 @@ int main(int argc, char** argv) {
         if (!running) break;
 
         const Uint64 now_ms = SDL_GetTicks64();
+        PendingPair active_pair = pair_poller.snapshot();
+        std::string cur_pair_key = active_pair.active
+            ? (active_pair.req_id + ":" + std::to_string(active_pair.remaining))
+            : "";
+        if (cur_pair_key != last_pair_key) {
+            last_pair_key = cur_pair_key;
+            need_redraw = true;
+        }
         if (update_notify_toast.exchange(false)) {
             hud_visible = true;
             hud_last_touch_ms = now_ms;
@@ -2651,10 +2891,14 @@ int main(int argc, char** argv) {
                 draw_text_centered(renderer, toast_rect, active_toast, 2, SDL_Color{248, 250, 252, 255});
                 SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_NONE);
             }
+            if (active_pair.active) {
+                draw_pair_approval_overlay(renderer, out_w, out_h, active_pair);
+            }
             SDL_RenderPresent(renderer);
         }
     }
 
+    pair_poller.stop();
     update_stop.store(true);
     if (update_check_thread.joinable()) update_check_thread.join();
     if (update_download_thread.joinable()) update_download_thread.join();
