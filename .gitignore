@@ -1,0 +1,26 @@
+# Secrets & local user settings (NEVER commit)
+config.json
+cloud_auth.json
+ui_prefs.json
+*.env
+.runtime/
+*.log
+
+# Build artifacts
+windows/build/
+pi/build/
+pi/freespotcam
+FreeSpotCam.app/
+FreeSpotCam.exe
+FreeSpotCam-aarch64.AppImage
+FreeSpotCam-macos-arm64.zip
+*.o
+*.res
+*.tmp
+*.new
+*.bak
+
+# macOS / editor junk
+.DS_Store
+__pycache__/
+*.pyc
