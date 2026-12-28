@@ -489,7 +489,7 @@ async function loadDevices() {
       <div class="devItem">
         <div>
           <div><b>${escHtml(item.name)}</b>${item.current ? ' <span class="badge">目前</span>' : ''}</div>
-          <div class="devMeta">${escHtml(item.ua_summary)} • ${escHtml(item.last_ip)} • 最後連線 ${escHtml(item.last_seen)}</div>
+          <div class="devMeta" title="${escHtml(item.last_ip)}">${escHtml(item.ua_summary)} • ${escHtml(item.location || item.last_ip)} • 最後連線 ${escHtml(item.last_seen)}</div>
         </div>
         <button class="devDel" data-id="${escHtml(item.device_id)}">移除</button>
       </div>`).join('');

@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import http.cookies
 import http.cookiejar
+import ipaddress
 import json
 import os
 import secrets
@@ -77,6 +78,106 @@ def sanitize_ascii_label(text: str, fallback: str) -> str:
     return cleaned[:24].upper()
 
 
+class GeoIpResolver:
+    """Cached IPv4/IPv6 reverse geolocation (ip-api.com primary, ipwho.is fallback)."""
+
+    TAILSCALE_NET = ipaddress.ip_network("100.64.0.0/10")
+    CACHE_TTL_SEC = 24 * 3600
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.cache: Dict[str, Tuple[float, str, str]] = {}
+
+    @staticmethod
+    def _clean_ascii(text: str, max_len: int = 24) -> str:
+        out = []
+        for ch in (text or ""):
+            o = ord(ch)
+            if 32 <= o < 127 and ch not in ",()":
+                out.append(ch)
+            elif ch in ",()":
+                out.append(" ")
+        s = " ".join("".join(out).split()).upper()
+        return s[:max_len].strip()
+
+    def lookup(self, ip_str: str) -> Tuple[str, str]:
+        """Returns (display_location, pi_geo_ascii)."""
+        ip_s = (ip_str or "").strip()
+        if not ip_s:
+            return "未知位置", "UNKNOWN"
+        try:
+            addr = ipaddress.ip_address(ip_s)
+            if addr.is_loopback:
+                return "本機", "LOCALHOST"
+            if addr.version == 4 and addr in self.TAILSCALE_NET:
+                return "Tailscale 內網", "TAILSCALE"
+            if addr.is_private or addr.is_link_local:
+                return "區網", "LAN"
+        except ValueError:
+            return ip_s, self._clean_ascii(ip_s, 24) or "UNKNOWN"
+
+        now = time.time()
+        with self.lock:
+            hit = self.cache.get(ip_s)
+            if hit and now < hit[0]:
+                return hit[1], hit[2]
+
+        display_loc = ""
+        pi_geo = ""
+
+        # Primary: ip-api.com
+        try:
+            url = f"http://ip-api.com/json/{urllib.parse.quote(ip_s)}?fields=status,country,countryCode,regionName,city,isp"
+            req = urllib.request.Request(url, headers={"User-Agent": "FreeSpotCam/2.0"})
+            with urllib.request.urlopen(req, timeout=2.5) as resp:
+                d = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if d.get("status") == "success":
+                city = str(d.get("city") or d.get("regionName") or "").strip()
+                cc = str(d.get("countryCode") or "").strip()
+                country = str(d.get("country") or cc).strip()
+                isp = str(d.get("isp") or "").strip()
+                if "Co., Ltd." in isp:
+                    isp = isp.replace("Co., Ltd.", "").strip()
+                parts = [p for p in (city, cc or country) if p]
+                display_loc = ", ".join(parts) if parts else country
+                if isp and display_loc:
+                    display_loc += f" ({isp})"
+                pi_parts = [p for p in (city, cc or country) if p]
+                pi_geo = self._clean_ascii(" / ".join(pi_parts), 24)
+        except Exception:
+            pass
+
+        # Fallback: ipwho.is
+        if not display_loc:
+            try:
+                url = f"https://ipwho.is/{urllib.parse.quote(ip_s)}"
+                req = urllib.request.Request(url, headers={"User-Agent": "FreeSpotCam/2.0"})
+                with urllib.request.urlopen(req, timeout=2.5) as resp:
+                    d = json.loads(resp.read().decode("utf-8", errors="replace"))
+                if d.get("success"):
+                    city = str(d.get("city") or d.get("region") or "").strip()
+                    cc = str(d.get("country_code") or "").strip()
+                    country = str(d.get("country") or cc).strip()
+                    isp = str((d.get("connection") or {}).get("isp") or "").strip()
+                    parts = [p for p in (city, cc or country) if p]
+                    display_loc = ", ".join(parts) if parts else country
+                    if isp and display_loc:
+                        display_loc += f" ({isp})"
+                    pi_parts = [p for p in (city, cc or country) if p]
+                    pi_geo = self._clean_ascii(" / ".join(pi_parts), 24)
+            except Exception:
+                pass
+
+        if not display_loc:
+            display_loc = "未知位置"
+        if not pi_geo:
+            pi_geo = "UNKNOWN"
+
+        with self.lock:
+            self.cache[ip_s] = (now + self.CACHE_TTL_SEC, display_loc, pi_geo)
+        return display_loc, pi_geo
+
+
 class DeviceWhitelistStore:
     def __init__(self, path: Path):
         self.path = path
@@ -106,7 +207,7 @@ class DeviceWhitelistStore:
         self.dirty = False
         self.last_save = time.time()
 
-    def approve(self, name: str, ua_summary: str, client_ip: str) -> Tuple[str, str]:
+    def approve(self, name: str, ua_summary: str, client_ip: str, location: str = "") -> Tuple[str, str]:
         device_id = secrets.token_hex(8)
         secret_hex = secrets.token_hex(32)
         token_hash = hashlib.sha256(secret_hex.encode("ascii")).hexdigest()
@@ -120,9 +221,19 @@ class DeviceWhitelistStore:
                 "approved_at": now_iso,
                 "last_seen": now_iso,
                 "last_ip": client_ip,
+                "location": location,
             }
             self._save_locked()
         return device_id, f"{device_id}.{secret_hex}"
+
+    def set_location(self, device_id: str, ip: str, location: str) -> None:
+        with self.lock:
+            entry = self.devices.get(device_id)
+            if not entry:
+                return
+            if entry.get("last_ip") == ip and entry.get("location") != location:
+                entry["location"] = location
+                self._save_locked()
 
     def verify_cookie(self, cookie_val: str, client_ip: str) -> Optional[str]:
         if not cookie_val or "." not in cookie_val:
@@ -140,6 +251,7 @@ class DeviceWhitelistStore:
             entry["last_seen"] = time.strftime("%Y-%m-%d %H:%M:%S")
             if client_ip and entry.get("last_ip") != client_ip:
                 entry["last_ip"] = client_ip
+                entry["location"] = ""
                 self.dirty = True
             elif time.time() - self.last_save > 300:
                 self.dirty = True
@@ -159,6 +271,7 @@ class DeviceWhitelistStore:
                         "approved_at": entry.get("approved_at", ""),
                         "last_seen": entry.get("last_seen", ""),
                         "last_ip": entry.get("last_ip", ""),
+                        "location": entry.get("location", ""),
                         "current": (dev_id == current_device_id),
                     }
                 )
@@ -190,7 +303,7 @@ class PairingManager:
             if r["status"] == "pending" and now >= r["expires_at"]:
                 r["status"] = "expired"
 
-    def create_request(self, name: str, ua: str, client_ip: str) -> Tuple[bool, dict]:
+    def create_request(self, name: str, ua: str, client_ip: str, location: str = "", geo: str = "UNKNOWN") -> Tuple[bool, dict]:
         now = time.time()
         ua_sum = summarize_ua(ua)
         clean_name = " ".join((name or "").split()).strip()[:48]
@@ -217,6 +330,8 @@ class PairingManager:
                 "label": ascii_label,
                 "ua": ua_sum,
                 "ip": client_ip,
+                "location": location,
+                "geo": geo or "UNKNOWN",
                 "created_at": now,
                 "expires_at": now + PAIR_TTL_SEC,
                 "status": "pending",
@@ -248,6 +363,8 @@ class PairingManager:
                 "label": r["label"],
                 "ua": r["ua"],
                 "ip": r["ip"],
+                "geo": r.get("geo") or "UNKNOWN",
+                "location": r.get("location") or "",
                 "remaining": max(1, int(round(r["expires_at"] - now))),
             }
 
@@ -261,7 +378,7 @@ class PairingManager:
                 return False, r["status"]
             if allow:
                 r["status"] = "approved"
-                dev_id, cookie_val = self.devices.approve(r["name"], r["ua"], r["ip"])
+                dev_id, cookie_val = self.devices.approve(r["name"], r["ua"], r["ip"], r.get("location", ""))
                 r["device_id"] = dev_id
                 r["issued_cookie"] = cookie_val
                 print(f"[pair] Approved device {dev_id} ({r['name']} / {r['ip']})", flush=True)
@@ -297,9 +414,9 @@ class PairingManager:
                     "remaining_attempts": left,
                     "error": f"驗證碼錯誤（剩餘 {left} 次機會）",
                 }, None
-            dev_id, cookie_val = self.devices.approve(r["name"], r["ua"], r["ip"])
+            dev_id, cookie_val = self.devices.approve(r["name"], r["ua"], r["ip"], r.get("location", ""))
             del self.requests[req_id]
-            print(f"[pair] Verified & approved device {dev_id} ({r['name']} / {r['ip']})", flush=True)
+            print(f"[pair] Verified & approved device {dev_id} ({r['name']} / {r.get('location') or r['ip']})", flush=True)
             return 200, {"ok": True, "status": "approved"}, cookie_val
 
     def poll(self, req_id: str, claim_secret: str) -> Tuple[dict, Optional[str]]:
@@ -634,6 +751,7 @@ class WebGateway:
         web_dir: Path,
         devices: DeviceWhitelistStore,
         pairing: PairingManager,
+        geo: GeoIpResolver,
         ptz: SpotCamCloudPtz,
     ):
         self.go2rtc_host = go2rtc_host
@@ -641,6 +759,7 @@ class WebGateway:
         self.web_dir = web_dir
         self.devices = devices
         self.pairing = pairing
+        self.geo = geo
         self.ptz = ptz
 
     async def proxy_raw(
@@ -766,7 +885,8 @@ class WebGateway:
                 except Exception:
                     d = {}
                 name = str(d.get("name", ""))
-                ok, res = self.pairing.create_request(name, headers.get("user-agent", ""), client_ip)
+                disp_loc, pi_geo = await asyncio.to_thread(self.geo.lookup, client_ip)
+                ok, res = self.pairing.create_request(name, headers.get("user-agent", ""), client_ip, disp_loc, pi_geo)
                 if not ok:
                     code = int(res.pop("status_code", 429))
                     await send_json(writer, {"ok": False, **res}, code, "Too Many Requests")
@@ -842,7 +962,13 @@ class WebGateway:
 
             # --- Device Whitelist Management ---
             if method == "GET" and path == "/api/devices":
-                await send_json(writer, {"ok": True, "devices": self.devices.list_devices(authed_device_id)})
+                devs = self.devices.list_devices(authed_device_id)
+                for item in devs:
+                    if not item.get("location") and item.get("last_ip"):
+                        disp_loc, _ = await asyncio.to_thread(self.geo.lookup, item["last_ip"])
+                        item["location"] = disp_loc
+                        self.devices.set_location(item["device_id"], item["last_ip"], disp_loc)
+                await send_json(writer, {"ok": True, "devices": devs})
                 return
 
             if method == "POST" and path == "/api/devices/revoke":
@@ -936,9 +1062,10 @@ async def run_server(args: argparse.Namespace) -> None:
     g_host, g_port_s = args.go2rtc.rsplit(":", 1)
     devices = DeviceWhitelistStore(Path(args.devices_file))
     pairing = PairingManager(devices)
+    geo = GeoIpResolver()
     ptz = SpotCamCloudPtz(Path(args.config), Path(args.cloud_auth))
     web_dir = Path(__file__).resolve().parent / "web"
-    gw = WebGateway(g_host, int(g_port_s), web_dir, devices, pairing, ptz)
+    gw = WebGateway(g_host, int(g_port_s), web_dir, devices, pairing, geo, ptz)
 
     server = await asyncio.start_server(gw.handle_client, args.host, args.port, limit=131072)
     addrs = ", ".join(str(s.getsockname()) for s in server.sockets)

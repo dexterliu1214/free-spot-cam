@@ -1784,6 +1784,7 @@ struct PendingPair {
     std::string label;
     std::string ua;
     std::string ip;
+    std::string geo;
     int remaining = 0;
 };
 
@@ -1910,6 +1911,7 @@ private:
                 next.label = simple_json_str(json, "label");
                 next.ua = simple_json_str(json, "ua");
                 next.ip = simple_json_str(json, "ip");
+                next.geo = simple_json_str(json, "geo");
                 next.remaining = simple_json_int(json, "remaining", 60);
                 if (next.req_id.empty()) next.active = false;
             }
@@ -1969,7 +1971,8 @@ static void draw_pair_approval_overlay(SDL_Renderer* r, int out_w, int out_h, co
     SDL_Rect dev_r{card.x + 14, card.y + 128, card.w - 28, 20};
     draw_text_centered(r, dev_r, line1, 2, white);
 
-    std::string line2 = "IP " + p.ip + "   " + std::to_string(p.remaining) + "S";
+    std::string geo_txt = p.geo.empty() ? "UNKNOWN" : p.geo;
+    std::string line2 = geo_txt + "   " + std::to_string(p.remaining) + "S";
     SDL_Rect meta_r{card.x + 14, card.y + 156, card.w - 28, 18};
     draw_text_centered(r, meta_r, line2, 2, dim);
 
