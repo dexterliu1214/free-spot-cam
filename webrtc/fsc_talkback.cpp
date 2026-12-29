@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include "freespotcam_core.h"
+#include "fsc_aec_shm.h"
 
 namespace {
 
@@ -186,6 +187,12 @@ int main(int argc, char** argv) {
 
     auto next_tick = std::chrono::steady_clock::now();
     int exit_code = 0;
+    int16_t ref_pcm[kSamplesPerFrame];
+    fsc_aec::RefWriter ref_writer;
+    if (!ref_writer.open()) {
+        std::fprintf(stderr, "WARN failed to open AEC shm %s\n", fsc_aec::kDefaultShmPath);
+        std::fflush(stderr);
+    }
 
     while (fsc_talkback_is_alive(client)) {
         if (g_stop.load() && fade_out_rem < 0) {
@@ -254,6 +261,10 @@ int main(int argc, char** argv) {
             exit_code = 5;
             break;
         }
+        if (ref_writer.is_open()) {
+            fsc_alaw_decode(alaw_out, ref_pcm, kSamplesPerFrame);
+            ref_writer.write_samples(ref_pcm, kSamplesPerFrame);
+        }
 
         ++frame_idx;
         next_tick += kFrameInterval;
@@ -265,6 +276,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    ref_writer.close();
     fsc_talkback_close(client);
     fsc_global_cleanup();
     return exit_code;

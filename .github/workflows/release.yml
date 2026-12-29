@@ -88,7 +88,8 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends \
             ca-certificates curl git g++ make pkg-config binutils file dpkg-dev \
-            libsdl2-dev libavcodec-dev libavutil-dev libswscale-dev libcurl4-openssl-dev
+            libsdl2-dev libavcodec-dev libavutil-dev libswscale-dev libcurl4-openssl-dev \
+            libwebrtc-audio-processing-dev
       - uses: actions/checkout@v4
       - name: Build freespotcam_arm64.deb
         env:

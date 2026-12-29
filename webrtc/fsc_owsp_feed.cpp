@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "freespotcam_core.h"
+#include "fsc_aec.h"
 
 namespace {
 
@@ -110,6 +111,9 @@ struct FlvMuxer {
     std::vector<uint8_t> sps;
     std::vector<uint8_t> pps;
     std::vector<uint8_t> tag_buf;
+    FscAecProcessor aec{nullptr, "aec-web"};
+    std::vector<int16_t> pcm_tmp;
+    std::vector<uint8_t> alaw_tmp;
 
     bool ensure_header() {
         if (header_written) return true;
@@ -252,7 +256,17 @@ struct FlvMuxer {
         tag_buf.clear();
         tag_buf.reserve(len + 1);
         tag_buf.push_back(0x72); // FLV SoundFormat=7 (G.711 A-law), 8kHz, 16-bit, mono
-        tag_buf.insert(tag_buf.end(), data, data + len);
+        if (aec.is_ref_active()) {
+            pcm_tmp.resize(len);
+            alaw_tmp.resize(len);
+            fsc_alaw_decode(data, pcm_tmp.data(), len);
+            aec.process(pcm_tmp.data(), len);
+            fsc_alaw_encode(pcm_tmp.data(), alaw_tmp.data(), len);
+            tag_buf.insert(tag_buf.end(), alaw_tmp.begin(), alaw_tmp.end());
+        } else {
+            aec.reset_if_idle();
+            tag_buf.insert(tag_buf.end(), data, data + len);
+        }
         write_tag(0x08, ts, tag_buf.data(), tag_buf.size());
     }
 };

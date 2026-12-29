@@ -9,12 +9,15 @@ mkdir -p "$BIN_DIR"
 chmod +x "$SCRIPT_DIR"/*.sh
 mkdir -p "$SCRIPT_DIR/music"
 
-echo "[1/5] Compiling fsc_owsp_feed (shared core -> FLV stdout)..."
-g++ -O2 -std=c++17 -Wall -Wextra \
-  -I"$ROOT_DIR/core" \
+echo "[1/5] Compiling fsc_owsp_feed (shared core + AEC3 -> FLV stdout)..."
+AEC_CFLAGS="$(pkg-config --cflags webrtc-audio-processing-1)"
+AEC_LIBS="$(pkg-config --libs webrtc-audio-processing-1)"
+g++ -O2 -std=c++17 -Wall -Wextra -DFSC_ENABLE_AEC=1 \
+  -I"$ROOT_DIR/core" $AEC_CFLAGS \
   "$SCRIPT_DIR/fsc_owsp_feed.cpp" \
   "$ROOT_DIR/core/freespotcam_core.cpp" \
-  -lcurl -lpthread \
+  "$ROOT_DIR/core/fsc_aec.cpp" \
+  $AEC_LIBS -lcurl -lpthread \
   -o "$SCRIPT_DIR/fsc_owsp_feed"
 chmod 755 "$SCRIPT_DIR/fsc_owsp_feed"
 

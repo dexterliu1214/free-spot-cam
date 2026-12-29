@@ -1,4 +1,5 @@
 #include "freespotcam_core.h"
+#include "fsc_aec.h"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -631,6 +632,7 @@ private:
 struct CallbackContext {
     SharedState* state = nullptr;
     VideoDecoder* decoder = nullptr;
+    FscAecProcessor aec{nullptr, "aec-pi"};
 };
 
 void on_owsp_status(void* user_data, FscStatus status, const char* host, int port, int /*mode*/, const char* msg) {
@@ -665,6 +667,7 @@ void on_owsp_audio(void* user_data, const uint8_t* data, size_t len, uint32_t /*
 
     state.pcm_buf.resize(len);
     fsc_alaw_decode(data, state.pcm_buf.data(), len);
+    ctx->aec.process(state.pcm_buf.data(), len);
     if (vol < 100) {
         const int32_t gain_q12 = (vol * 4096) / 100;
         for (size_t i = 0; i < len; ++i) {
