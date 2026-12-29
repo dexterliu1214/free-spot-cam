@@ -92,8 +92,32 @@ int fsc_cloud_login_and_list(const char* base_url,
                              char* out_err,
                              size_t out_err_size);
 
-/* ITU-T G.711 A-law -> 16-bit signed linear PCM decoder. */
+/* ITU-T G.711 A-law <-> 16-bit signed linear PCM codecs. */
 void fsc_alaw_decode(const uint8_t* src, int16_t* dst, size_t len);
+uint8_t fsc_alaw_encode_sample(int16_t pcm);
+void fsc_alaw_encode(const int16_t* src, uint8_t* dst, size_t len);
+
+/* Direct LAN OWSP two-way audio (talkback) client. */
+typedef struct FscTalkbackFormat {
+    uint16_t result;
+    uint16_t audio_fmt;
+    uint16_t channels;
+    uint32_t sample_rate;
+    uint16_t bits_per_sample;
+} FscTalkbackFormat;
+
+typedef struct FscTalkbackClient FscTalkbackClient;
+
+FscTalkbackClient* fsc_talkback_open(const FscConfig* cfg,
+                                     FscTalkbackFormat* out_fmt,
+                                     char* out_err,
+                                     size_t out_err_size);
+int fsc_talkback_send_audio(FscTalkbackClient* client,
+                            const uint8_t* data,
+                            size_t len,
+                            uint32_t timestamp_ms);
+int fsc_talkback_is_alive(const FscTalkbackClient* client);
+void fsc_talkback_close(FscTalkbackClient* client);
 
 /* Direct LAN OWSP streaming client. */
 FscOwspClient* fsc_owsp_create(const FscConfig* cfg, const FscOwspCallbacks* cbs);

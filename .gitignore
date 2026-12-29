@@ -28,6 +28,10 @@ __pycache__/
 # WebRTC gateway local binaries, credentials, and runtime state
 webrtc/bin/
 webrtc/fsc_owsp_feed
+webrtc/fsc_talkback
+webrtc/music/
+webrtc/.presets/
+webrtc/.talkback_vol
 webrtc/web_auth.json
 webrtc/approved_devices.json
 webrtc/*.log

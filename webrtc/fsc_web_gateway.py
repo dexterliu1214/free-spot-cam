@@ -6,19 +6,26 @@ Zero third-party dependencies (Python 3 stdlib asyncio only).
 
 import argparse
 import asyncio
+import atexit
 import hashlib
 import hmac
 import http.cookies
 import http.cookiejar
 import ipaddress
 import json
+import math
 import os
+import re
 import secrets
+import signal
+import struct
+import subprocess
 import sys
 import threading
 import time
 import urllib.parse
 import urllib.request
+import wave
 import email.utils
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -633,6 +640,449 @@ class SpotCamCloudPtz:
             return ok, f"HTTP {st}" if not ok else f"Preset {idx}"
 
 
+# MARK: - Camera Speaker Audio Manager (LAN OWSP Talkback)
+
+MAX_AUDIO_UPLOAD_BYTES = 25 * 1024 * 1024
+ALLOWED_AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac", ".opus"}
+
+BUILTIN_AUDIO_PRESETS = [
+    {
+        "id": "preset:pink",
+        "name": "粉紅噪音（柔和助眠）",
+        "kind": "preset",
+        "filter": "anoisesrc=color=pink:sample_rate=8000:amplitude=0.45",
+        "af": "highpass=f=120,lowpass=f=2600",
+    },
+    {
+        "id": "preset:brown",
+        "name": "褐噪音（低沉雨聲感）",
+        "kind": "preset",
+        "filter": "anoisesrc=color=brown:sample_rate=8000:amplitude=0.55",
+        "af": "highpass=f=100,lowpass=f=2000",
+    },
+    {
+        "id": "preset:white",
+        "name": "白噪音（輕柔噓聲）",
+        "kind": "preset",
+        "filter": "anoisesrc=color=white:sample_rate=8000:amplitude=0.32",
+        "af": "highpass=f=150,lowpass=f=2800",
+    },
+    {
+        "id": "preset:lullaby",
+        "name": "溫柔八音盒（小星星）",
+        "kind": "preset",
+        "wav": "twinkle_musicbox.wav",
+        "af": "highpass=f=100,lowpass=f=3400",
+    },
+]
+
+
+def _synthesize_musicbox_wav(out_path: Path) -> None:
+    """Synthesize a gentle 8kHz mono music-box Twinkle Twinkle Little Star WAV using stdlib only."""
+    sr = 8000
+    beat_sec = 60.0 / 68.0
+    notes_hz = {
+        "C5": 523.25,
+        "D5": 587.33,
+        "E5": 659.25,
+        "F5": 698.46,
+        "G5": 783.99,
+        "A5": 880.00,
+    }
+    melody = [
+        ("C5", 1), ("C5", 1), ("G5", 1), ("G5", 1), ("A5", 1), ("A5", 1), ("G5", 2),
+        ("F5", 1), ("F5", 1), ("E5", 1), ("E5", 1), ("D5", 1), ("D5", 1), ("C5", 2),
+        ("G5", 1), ("G5", 1), ("F5", 1), ("F5", 1), ("E5", 1), ("E5", 1), ("D5", 2),
+        ("G5", 1), ("G5", 1), ("F5", 1), ("F5", 1), ("E5", 1), ("E5", 1), ("D5", 2),
+        ("C5", 1), ("C5", 1), ("G5", 1), ("G5", 1), ("A5", 1), ("A5", 1), ("G5", 2),
+        ("F5", 1), ("F5", 1), ("E5", 1), ("E5", 1), ("D5", 1), ("D5", 1), ("C5", 2),
+        (None, 2),
+    ]
+    samples = bytearray()
+    for note, beats in melody:
+        n_samp = int(round(beats * beat_sec * sr))
+        if note is None:
+            samples.extend(b"\x00\x00" * n_samp)
+            continue
+        freq = notes_hz[note]
+        decay = 3.2 if beats == 1 else 2.2
+        attack_len = max(1, int(0.012 * sr))
+        for i in range(n_samp):
+            t = i / sr
+            env = math.exp(-decay * t)
+            if i < attack_len:
+                env *= i / attack_len
+            # Pure gentle bell: fundamental + soft 2nd harmonic
+            val = 0.60 * env * (
+                0.82 * math.sin(2.0 * math.pi * freq * t)
+                + 0.18 * math.sin(4.0 * math.pi * freq * t) * math.exp(-2.0 * t)
+            )
+            s = max(-32767, min(32767, int(round(val * 24000))))
+            samples.extend(struct.pack("<h", s))
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_suffix(".tmp")
+    with wave.open(str(tmp), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(samples)
+    os.replace(tmp, out_path)
+
+
+def sanitize_audio_filename(raw_name: str) -> Optional[str]:
+    base = Path(raw_name.replace("\\", "/")).name.strip()
+    if not base or base.startswith("."):
+        return None
+    stem = Path(base).stem.strip()
+    ext = Path(base).suffix.lower()
+    if ext not in ALLOWED_AUDIO_EXTS:
+        return None
+    # Strip control chars and shell/path metachars while keeping CJK & friendly punctuation.
+    stem = re.sub(r'[\\/:*?"<>|\x00-\x1f\x7f]+', "_", stem)
+    stem = " ".join(stem.split()).strip(" .")
+    if not stem:
+        stem = "track"
+    stem = stem[:64]
+    return stem + ext
+
+
+class SpeakerAudioManager:
+    def __init__(self, base_dir: Path, config_path: Path):
+        self.base_dir = base_dir
+        self.config_path = config_path
+        self.music_dir = base_dir / "music"
+        self.presets_dir = base_dir / ".presets"
+        self.vol_file = base_dir / ".talkback_vol"
+        self.talkback_bin = base_dir / "fsc_talkback"
+        self.music_dir.mkdir(parents=True, exist_ok=True)
+        self.presets_dir.mkdir(parents=True, exist_ok=True)
+
+        self.lock = threading.Lock()
+        self.ff_proc: Optional[subprocess.Popen] = None
+        self.tb_proc: Optional[subprocess.Popen] = None
+        self.playing = False
+        self.track_id = ""
+        self.track_name = ""
+        self.volume = 35
+        self.loop = True
+        self.timer_min = 0
+        self.stop_at = 0.0
+        self.last_error = ""
+        self.session_gen = 0
+        self._write_vol_file(self.volume)
+
+    def _write_vol_file(self, vol: int) -> None:
+        v = max(0, min(100, int(vol)))
+        tmp = self.vol_file.with_suffix(".tmp")
+        tmp.write_text(f"{v}\n", encoding="ascii")
+        os.replace(tmp, self.vol_file)
+
+    def _ensure_lullaby_wav(self) -> Path:
+        wav_path = self.presets_dir / "twinkle_musicbox.wav"
+        if not wav_path.exists():
+            _synthesize_musicbox_wav(wav_path)
+        return wav_path
+
+    def list_tracks(self) -> List[dict]:
+        tracks = [{"id": p["id"], "name": p["name"], "kind": "preset"} for p in BUILTIN_AUDIO_PRESETS]
+        try:
+            files = sorted(self.music_dir.iterdir(), key=lambda x: x.name.lower())
+        except OSError:
+            files = []
+        for f in files:
+            if not f.is_file() or f.name.startswith("."):
+                continue
+            if f.suffix.lower() not in ALLOWED_AUDIO_EXTS:
+                continue
+            try:
+                sz = f.stat().st_size
+            except OSError:
+                sz = 0
+            tracks.append(
+                {
+                    "id": f"file:{f.name}",
+                    "name": f.stem,
+                    "filename": f.name,
+                    "size": sz,
+                    "kind": "file",
+                }
+            )
+        return tracks
+
+    def get_status(self) -> dict:
+        with self.lock:
+            remaining = 0
+            if self.playing and self.stop_at > 0:
+                remaining = max(0, int(math.ceil(self.stop_at - time.time())))
+            return {
+                "ok": True,
+                "playing": self.playing,
+                "track_id": self.track_id,
+                "track_name": self.track_name,
+                "volume": self.volume,
+                "loop": self.loop,
+                "timer_min": self.timer_min,
+                "remaining_sec": remaining,
+                "last_error": self.last_error,
+                "tracks": self.list_tracks(),
+            }
+
+    def set_volume(self, vol: int) -> dict:
+        v = max(0, min(100, int(vol)))
+        with self.lock:
+            self.volume = v
+            self._write_vol_file(v)
+            return {"ok": True, "volume": v}
+
+    def _terminate_procs(self, ff: Optional[subprocess.Popen], tb: Optional[subprocess.Popen]) -> None:
+        # Terminate fsc_talkback first so it performs 300ms fade-out + stopTalking cleanly.
+        if tb and tb.poll() is None:
+            try:
+                tb.terminate()
+            except OSError:
+                pass
+            try:
+                tb.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                try:
+                    tb.kill()
+                    tb.wait(timeout=1.0)
+                except Exception:
+                    pass
+        if ff and ff.poll() is None:
+            try:
+                ff.terminate()
+            except OSError:
+                pass
+            try:
+                ff.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    ff.kill()
+                    ff.wait(timeout=1.0)
+                except Exception:
+                    pass
+
+    def _stop_locked(self) -> Tuple[Optional[subprocess.Popen], Optional[subprocess.Popen]]:
+        self.session_gen += 1
+        ff, tb = self.ff_proc, self.tb_proc
+        self.ff_proc = None
+        self.tb_proc = None
+        self.playing = False
+        self.stop_at = 0.0
+        self.timer_min = 0
+        return ff, tb
+
+    def stop(self) -> dict:
+        with self.lock:
+            ff, tb = self._stop_locked()
+        self._terminate_procs(ff, tb)
+        return self.get_status()
+
+    def _resolve_track(self, track_id: str) -> Tuple[Optional[List[str]], str, str]:
+        tid = (track_id or "").strip()
+        for p in BUILTIN_AUDIO_PRESETS:
+            if p["id"] == tid:
+                if "wav" in p:
+                    wav_path = self._ensure_lullaby_wav()
+                    cmd = [
+                        "ffmpeg", "-hide_banner", "-loglevel", "error",
+                        "-stream_loop", "-1",
+                        "-i", str(wav_path),
+                        "-vn",
+                        "-af", p["af"],
+                        "-f", "s16le", "-ac", "1", "-ar", "8000", "pipe:1",
+                    ]
+                else:
+                    cmd = [
+                        "ffmpeg", "-hide_banner", "-loglevel", "error",
+                        "-f", "lavfi", "-i", p["filter"],
+                        "-af", p["af"],
+                        "-f", "s16le", "-ac", "1", "-ar", "8000", "pipe:1",
+                    ]
+                return cmd, p["name"], ""
+
+        if tid.startswith("file:"):
+            fname = tid[5:]
+            if not fname or Path(fname).name != fname or "/" in fname or "\\" in fname:
+                return None, "", "無效的音檔名稱"
+            target = (self.music_dir / fname).resolve()
+            music_root = self.music_dir.resolve()
+            if target.parent != music_root or not target.is_file():
+                return None, "", "找不到指定的音樂檔案"
+            if target.suffix.lower() not in ALLOWED_AUDIO_EXTS:
+                return None, "", "不支援的音檔格式"
+            return None, target.stem, str(target)
+
+        return None, "", "找不到指定的音軌"
+
+    def play(self, track_id: str, volume: int = 35, loop: bool = True, timer_min: int = 0) -> Tuple[bool, dict]:
+        if not self.talkback_bin.is_file():
+            return False, {"ok": False, "error": "找不到 fsc_talkback 執行檔，請先執行 setup_pi_webrtc.sh"}
+
+        preset_cmd, track_name, file_path = self._resolve_track(track_id)
+        if preset_cmd is None and not file_path:
+            return False, {"ok": False, "error": track_name or "無效的音軌"}
+
+        vol = max(0, min(100, int(volume)))
+        t_min = max(0, min(240, int(timer_min)))
+        do_loop = bool(loop)
+
+        if preset_cmd is not None:
+            ff_cmd = preset_cmd
+            if not do_loop and "-stream_loop" in ff_cmd:
+                idx = ff_cmd.index("-stream_loop")
+                del ff_cmd[idx:idx + 2]
+        else:
+            ff_cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error"]
+            if do_loop:
+                ff_cmd.extend(["-stream_loop", "-1"])
+            ff_cmd.extend([
+                "-i", file_path,
+                "-vn",
+                "-af", "highpass=f=100,lowpass=f=3600",
+                "-f", "s16le", "-ac", "1", "-ar", "8000", "pipe:1",
+            ])
+
+        # Stop any active playback before opening a new talkback session.
+        with self.lock:
+            old_ff, old_tb = self._stop_locked()
+        self._terminate_procs(old_ff, old_tb)
+
+        self._write_vol_file(vol)
+        tb_cmd = [
+            str(self.talkback_bin),
+            "--config", str(self.config_path),
+            "--volume", str(vol),
+            "--vol-file", str(self.vol_file),
+            "--fade-in-ms", "1500",
+        ]
+
+        try:
+            ff_proc = subprocess.Popen(
+                ff_cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            tb_proc = subprocess.Popen(
+                tb_cmd,
+                stdin=ff_proc.stdout,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+            )
+            if ff_proc.stdout:
+                ff_proc.stdout.close()
+        except Exception as exc:
+            return False, {"ok": False, "error": f"啟動播音失敗: {exc}"}
+
+        ready_evt = threading.Event()
+        err_holder = {"msg": ""}
+
+        def read_stderr(proc: subprocess.Popen) -> None:
+            assert proc.stderr is not None
+            try:
+                for raw_line in proc.stderr:
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    print(f"[talkback] {line}", flush=True)
+                    if line.startswith("READY "):
+                        ready_evt.set()
+                    elif line.startswith("ERROR "):
+                        err_holder["msg"] = line[6:].strip()
+                        ready_evt.set()
+            except Exception:
+                pass
+            finally:
+                ready_evt.set()
+
+        t_err = threading.Thread(target=read_stderr, args=(tb_proc,), daemon=True)
+        t_err.start()
+
+        waited_ok = ready_evt.wait(timeout=5.0)
+        if not waited_ok or err_holder["msg"] or tb_proc.poll() is not None:
+            msg = err_holder["msg"] or ("等待攝影機回應逾時" if not waited_ok else "攝影機播音意外結束")
+            self._terminate_procs(ff_proc, tb_proc)
+            with self.lock:
+                self.last_error = msg
+            return False, {"ok": False, "error": msg}
+
+        stop_at = (time.time() + t_min * 60.0) if t_min > 0 else 0.0
+        with self.lock:
+            self.session_gen += 1
+            my_gen = self.session_gen
+            self.ff_proc = ff_proc
+            self.tb_proc = tb_proc
+            self.playing = True
+            self.track_id = track_id
+            self.track_name = track_name
+            self.volume = vol
+            self.loop = do_loop
+            self.timer_min = t_min
+            self.stop_at = stop_at
+            self.last_error = ""
+
+        def watchdog() -> None:
+            while True:
+                time.sleep(0.5)
+                with self.lock:
+                    if self.session_gen != my_gen or not self.playing:
+                        return
+                    timed_out = (self.stop_at > 0 and time.time() >= self.stop_at)
+                    tb_done = (self.tb_proc is None or self.tb_proc.poll() is not None)
+                    if timed_out or tb_done:
+                        ff_c, tb_c = self._stop_locked()
+                        break
+                # loop continues if still active
+            self._terminate_procs(ff_c, tb_c)
+            if timed_out:
+                print(f"[talkback] Sleep timer reached ({t_min}m), stopped cleanly.", flush=True)
+
+        threading.Thread(target=watchdog, daemon=True).start()
+        return True, self.get_status()
+
+    def save_upload(self, raw_name: str, data: bytes) -> Tuple[bool, dict]:
+        fname = sanitize_audio_filename(raw_name)
+        if not fname:
+            return False, {"ok": False, "error": "不支援的檔名或格式（支援 MP3 / WAV / M4A / AAC / OGG / FLAC / OPUS）"}
+        if not data:
+            return False, {"ok": False, "error": "檔案是空的"}
+        if len(data) > MAX_AUDIO_UPLOAD_BYTES:
+            return False, {"ok": False, "error": "檔案超過 25 MB 上限"}
+        dest = (self.music_dir / fname).resolve()
+        if dest.parent != self.music_dir.resolve():
+            return False, {"ok": False, "error": "無效的儲存路徑"}
+        tmp = dest.with_suffix(dest.suffix + ".tmp")
+        tmp.write_bytes(data)
+        os.replace(tmp, dest)
+        print(f"[talkback] Uploaded audio track: {fname} ({len(data)} bytes)", flush=True)
+        status = self.get_status()
+        status["uploaded_id"] = f"file:{fname}"
+        return True, status
+
+    def delete_file(self, track_id: str) -> Tuple[bool, dict]:
+        if not track_id or not track_id.startswith("file:"):
+            return False, {"ok": False, "error": "內建音效無法刪除"}
+        fname = track_id[5:]
+        if not fname or Path(fname).name != fname or "/" in fname or "\\" in fname:
+            return False, {"ok": False, "error": "無效的音檔名稱"}
+        target = (self.music_dir / fname).resolve()
+        if target.parent != self.music_dir.resolve() or not target.is_file():
+            return False, {"ok": False, "error": "找不到檔案"}
+        with self.lock:
+            is_cur = self.playing and self.track_id == track_id
+            old_ff, old_tb = self._stop_locked() if is_cur else (None, None)
+        if old_ff or old_tb:
+            self._terminate_procs(old_ff, old_tb)
+        target.unlink()
+        print(f"[talkback] Deleted audio track: {fname}", flush=True)
+        return True, self.get_status()
+
+
 # MARK: - HTTP & WebSocket Reverse Proxy Server
 
 def parse_http_headers(raw: bytes) -> Tuple[str, str, Dict[str, str]]:
@@ -758,6 +1208,7 @@ class WebGateway:
         pairing: PairingManager,
         geo: GeoIpResolver,
         ptz: SpotCamCloudPtz,
+        audio: SpeakerAudioManager,
     ):
         self.go2rtc_host = go2rtc_host
         self.go2rtc_port = go2rtc_port
@@ -766,6 +1217,7 @@ class WebGateway:
         self.pairing = pairing
         self.geo = geo
         self.ptz = ptz
+        self.audio = audio
 
     async def proxy_raw(
         self,
@@ -837,20 +1289,6 @@ class WebGateway:
         parsed = urllib.parse.urlsplit(target)
         path = parsed.path or "/"
 
-        cl_str = headers.get("content-length", "0")
-        try:
-            content_len = max(0, min(1_048_576, int(cl_str)))
-        except ValueError:
-            content_len = 0
-
-        body = b""
-        if content_len > 0:
-            try:
-                body = await asyncio.wait_for(reader.readexactly(content_len), timeout=15.0)
-            except Exception:
-                writer.close()
-                return
-
         is_https = (
             headers.get("x-forwarded-proto", "").lower() == "https"
             or bool(headers.get("tailscale-funnel-request"))
@@ -859,6 +1297,40 @@ class WebGateway:
         device_cookie = get_cookie_value(headers, DEVICE_COOKIE_NAME)
         authed_device_id = self.devices.verify_cookie(device_cookie, client_ip)
         authed = bool(authed_device_id)
+
+        cl_str = headers.get("content-length", "0")
+        try:
+            content_len = max(0, int(cl_str))
+        except ValueError:
+            content_len = 0
+
+        is_audio_upload = (method == "POST" and path == "/api/audio/upload")
+        if is_audio_upload and not authed:
+            await send_json(writer, {"ok": False, "error": "Unauthorized"}, 401, "Unauthorized")
+            writer.close()
+            return
+
+        max_body = MAX_AUDIO_UPLOAD_BYTES if is_audio_upload else 1_048_576
+        if content_len > max_body:
+            await send_json(
+                writer,
+                {"ok": False, "error": "檔案超過 25 MB 上限" if is_audio_upload else "Payload too large"},
+                413,
+                "Payload Too Large",
+            )
+            writer.close()
+            return
+
+        body = b""
+        if content_len > 0:
+            try:
+                body = await asyncio.wait_for(
+                    reader.readexactly(content_len),
+                    timeout=60.0 if is_audio_upload else 15.0,
+                )
+            except Exception:
+                writer.close()
+                return
 
         try:
             # --- Localhost-only internal routes for Pi touchscreen approval dialog ---
@@ -1032,6 +1504,58 @@ class WebGateway:
                 await send_json(writer, {"ok": ok, "message": msg}, 200 if ok else 502, "OK" if ok else "Bad Gateway")
                 return
 
+            # --- Camera Speaker / Music / Lullaby APIs (LAN OWSP Talkback) ---
+            if method == "GET" and path == "/api/audio/status":
+                st = await asyncio.to_thread(self.audio.get_status)
+                await send_json(writer, st)
+                return
+
+            if method == "POST" and path == "/api/audio/play":
+                try:
+                    d = json.loads(body.decode("utf-8") or "{}")
+                except Exception:
+                    await send_json(writer, {"ok": False, "error": "Invalid JSON"}, 400, "Bad Request")
+                    return
+                track = str(d.get("track", ""))
+                volume = int(d.get("volume", 35))
+                loop = bool(d.get("loop", True))
+                timer_min = int(d.get("timer_min", 0))
+                ok, res = await asyncio.to_thread(self.audio.play, track, volume, loop, timer_min)
+                await send_json(writer, res, 200 if ok else 502, "OK" if ok else "Bad Gateway")
+                return
+
+            if method == "POST" and path == "/api/audio/stop":
+                st = await asyncio.to_thread(self.audio.stop)
+                await send_json(writer, st)
+                return
+
+            if method == "POST" and path == "/api/audio/volume":
+                try:
+                    d = json.loads(body.decode("utf-8") or "{}")
+                except Exception:
+                    await send_json(writer, {"ok": False, "error": "Invalid JSON"}, 400, "Bad Request")
+                    return
+                res = await asyncio.to_thread(self.audio.set_volume, int(d.get("volume", 35)))
+                await send_json(writer, res)
+                return
+
+            if method == "POST" and path == "/api/audio/upload":
+                qs = urllib.parse.parse_qs(parsed.query)
+                raw_name = (qs.get("name") or [""])[0]
+                ok, res = await asyncio.to_thread(self.audio.save_upload, raw_name, body)
+                await send_json(writer, res, 200 if ok else 400, "OK" if ok else "Bad Request")
+                return
+
+            if method == "POST" and path == "/api/audio/delete":
+                try:
+                    d = json.loads(body.decode("utf-8") or "{}")
+                except Exception:
+                    await send_json(writer, {"ok": False, "error": "Invalid JSON"}, 400, "Bad Request")
+                    return
+                ok, res = await asyncio.to_thread(self.audio.delete_file, str(d.get("track", "")))
+                await send_json(writer, res, 200 if ok else 400, "OK" if ok else "Bad Request")
+                return
+
             # --- Authenticated go2rtc streaming proxy ---
             if path == "/api/ws" and headers.get("upgrade", "").lower() == "websocket":
                 origin = headers.get("origin", "")
@@ -1074,14 +1598,26 @@ async def run_server(args: argparse.Namespace) -> None:
     pairing = PairingManager(devices)
     geo = GeoIpResolver()
     ptz = SpotCamCloudPtz(Path(args.config), Path(args.cloud_auth))
+    audio = SpeakerAudioManager(Path(__file__).resolve().parent, Path(args.config))
+    atexit.register(audio.stop)
+
+    def _on_term(signum, _frame):
+        audio.stop()
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, _on_term)
+
     web_dir = Path(__file__).resolve().parent / "web"
-    gw = WebGateway(g_host, int(g_port_s), web_dir, devices, pairing, geo, ptz)
+    gw = WebGateway(g_host, int(g_port_s), web_dir, devices, pairing, geo, ptz, audio)
 
     server = await asyncio.start_server(gw.handle_client, args.host, args.port, limit=131072)
     addrs = ", ".join(str(s.getsockname()) for s in server.sockets)
     print(f"[gateway] Listening on {addrs} -> go2rtc {args.go2rtc}", flush=True)
-    async with server:
-        await server.serve_forever()
+    try:
+        async with server:
+            await server.serve_forever()
+    finally:
+        audio.stop()
 
 
 def main() -> None:

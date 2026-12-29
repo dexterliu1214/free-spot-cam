@@ -375,6 +375,35 @@ std::vector<uint8_t> build_keepalive_packet(int channel) {
     return buf;
 }
 
+std::vector<uint8_t> build_talk_cmd_packet(uint8_t cmd) {
+    std::vector<uint8_t> buf(20, 0);
+    write_be32(buf.data(), 16);
+    write_le32(buf.data() + 4, 0);
+    write_le16(buf.data() + 8, 0x014B);
+    write_le16(buf.data() + 10, 8);
+    buf[16] = cmd; // byte offset 4 within 8-byte payload (1=start, 2=stop)
+    return buf;
+}
+
+uint8_t encode_alaw_sample_impl(int16_t pcm) {
+    int sample = static_cast<int>(pcm);
+    int mask = 0xD5;
+    if (sample < 0) {
+        sample = -sample;
+        mask = 0x55;
+    }
+    if (sample > 32635) sample = 32635;
+
+    int exponent = 7;
+    int exp_mask = 0x4000;
+    while (exponent > 0 && (sample & exp_mask) == 0) {
+        --exponent;
+        exp_mask >>= 1;
+    }
+    int mantissa = (sample >> ((exponent == 0) ? 4 : (exponent + 3))) & 0x0F;
+    return static_cast<uint8_t>(((exponent << 4) | mantissa) ^ mask);
+}
+
 bool send_all(SockFd fd, const uint8_t* data, size_t len) {
     int flags = 0;
 #ifdef MSG_NOSIGNAL
@@ -2418,6 +2447,283 @@ void fsc_alaw_decode(const uint8_t* src, int16_t* dst, size_t len) {
     for (size_t i = 0; i < len; ++i) {
         dst[i] = g_alaw_table[src[i]];
     }
+}
+
+uint8_t fsc_alaw_encode_sample(int16_t pcm) {
+    return encode_alaw_sample_impl(pcm);
+}
+
+void fsc_alaw_encode(const int16_t* src, uint8_t* dst, size_t len) {
+    if (!src || !dst || len == 0) return;
+    for (size_t i = 0; i < len; ++i) {
+        dst[i] = encode_alaw_sample_impl(src[i]);
+    }
+}
+
+struct FscTalkbackClient {
+    SockFd fd = kInvalidSock;
+    int channel = 0;
+    std::atomic<bool> alive{false};
+    std::atomic<bool> stop_flag{false};
+    std::mutex send_mu;
+    std::chrono::steady_clock::time_point last_keepalive {};
+    std::vector<uint8_t> pkt_buf;
+    std::thread drain_thread;
+
+    void drain_loop() {
+        uint8_t hdr[8];
+        std::vector<uint8_t> body;
+        while (!stop_flag.load()) {
+            if (!recv_exact(fd, hdr, sizeof(hdr))) {
+                break;
+            }
+            uint32_t pkt_len = read_be32(hdr);
+            if (pkt_len < 4 || pkt_len > kMaxBodyLen) {
+                break;
+            }
+            size_t body_len = pkt_len - 4;
+            body.resize(body_len);
+            if (!recv_exact(fd, body.data(), body_len)) {
+                break;
+            }
+        }
+        alive.store(false);
+    }
+};
+
+static void set_err(char* out_err, size_t out_err_size, const std::string& msg) {
+    if (out_err && out_err_size > 0) {
+        copy_cstr(out_err, out_err_size, msg);
+    }
+}
+
+FscTalkbackClient* fsc_talkback_open(const FscConfig* cfg,
+                                     FscTalkbackFormat* out_fmt,
+                                     char* out_err,
+                                     size_t out_err_size) {
+    if (out_fmt) *out_fmt = {};
+    if (!cfg || cfg->sn[0] == '\0' || cfg->uid[0] == '\0') {
+        set_err(out_err, out_err_size, "Missing camera sn/uid in config");
+        return nullptr;
+    }
+
+    const std::string sn(cfg->sn);
+    const std::string uid(cfg->uid);
+    std::string cam_ip(cfg->ip);
+    int cam_port = (cfg->port > 0) ? cfg->port : static_cast<int>(kDefaultTcpPort);
+
+    if (cam_ip.empty()) {
+        if (!discover_camera(sn, cam_ip, cam_port, 3.0)) {
+            set_err(out_err, out_err_size, "Camera not found on LAN");
+            return nullptr;
+        }
+    }
+
+    SockFd fd = connect_tcp_with_timeout(cam_ip, cam_port, kConnectTimeoutMs);
+    if (!sock_is_valid(fd)) {
+        set_err(out_err, out_err_size, "TCP connect failed: " + last_sock_err());
+        return nullptr;
+    }
+
+    // Use sub-stream (mode=1) to minimize downlink traffic on the talkback socket.
+    const std::string passwd = derive_password(sn, uid);
+    auto login_pkt = build_login_packet(passwd, cfg->channel, 1);
+    if (!send_all(fd, login_pkt.data(), login_pkt.size())) {
+        close_sock(fd);
+        set_err(out_err, out_err_size, "Failed sending OWSP login");
+        return nullptr;
+    }
+
+    bool logged_in = false;
+    bool got_talk_resp = false;
+    FscTalkbackFormat fmt {};
+    std::vector<uint8_t> body_buf;
+    std::string seen_tlvs;
+    int seen_count = 0;
+
+    auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+    uint8_t hdr[8];
+
+    while (std::chrono::steady_clock::now() < wait_deadline) {
+        if (!recv_exact(fd, hdr, sizeof(hdr))) {
+            break;
+        }
+        uint32_t pkt_len = read_be32(hdr);
+        if (pkt_len < 4 || pkt_len > kMaxBodyLen) {
+            break;
+        }
+        size_t body_len = pkt_len - 4;
+        body_buf.resize(body_len);
+        if (!recv_exact(fd, body_buf.data(), body_len)) {
+            break;
+        }
+
+        size_t pos = 0;
+        while (pos + 4 <= body_len) {
+            uint16_t tlv_type = read_le16(body_buf.data() + pos);
+            uint16_t tlv_len = read_le16(body_buf.data() + pos + 2);
+            pos += 4;
+
+            const uint8_t* val_ptr = body_buf.data() + pos;
+            size_t val_len = tlv_len;
+            if (tlv_type == 0x0064 || tlv_type == 0x0065) {
+                pos = body_len;
+                continue;
+            }
+            if (pos + tlv_len > body_len) break;
+            pos += tlv_len;
+
+            if (seen_count < 16) {
+                char hex_tag[12];
+                std::snprintf(hex_tag, sizeof(hex_tag), "0x%04X", tlv_type);
+                if (!seen_tlvs.empty()) seen_tlvs += ",";
+                seen_tlvs += hex_tag;
+                ++seen_count;
+            }
+
+            if (tlv_type == 0x002A) {
+                if (val_len < 2) continue;
+                uint16_t result = read_le16(val_ptr);
+                if (result != 1) {
+                    close_sock(fd);
+                    set_err(out_err, out_err_size, "Camera login rejected: " + std::to_string(result));
+                    return nullptr;
+                }
+                logged_in = true;
+                auto start_pkt = build_talk_cmd_packet(1);
+                if (!send_all(fd, start_pkt.data(), start_pkt.size())) {
+                    close_sock(fd);
+                    set_err(out_err, out_err_size, "Failed sending startTalking (0x014B)");
+                    return nullptr;
+                }
+                wait_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+                log_core("Talkback: login OK, sent startTalking (0x014B cmd=1) to " +
+                         cam_ip + ":" + std::to_string(cam_port));
+            } else if (tlv_type == 0x014C) {
+                std::string hex_dump;
+                for (size_t i = 0; i < val_len && i < 32; ++i) {
+                    char hb[4];
+                    std::snprintf(hb, sizeof(hb), "%02X ", val_ptr[i]);
+                    hex_dump += hb;
+                }
+                if (val_len >= 2) fmt.result = read_le16(val_ptr);
+                if (val_len >= 8) fmt.sample_rate = read_le32(val_ptr + 4);
+                if (val_len >= 14) fmt.audio_fmt = read_le16(val_ptr + 12);
+                if (val_len >= 16) fmt.channels = read_le16(val_ptr + 14);
+                if (val_len >= 20) fmt.bits_per_sample = read_le16(val_ptr + 18);
+                log_core("Talkback: onTalkingResp (0x014C) len=" + std::to_string(val_len) +
+                         " result=" + std::to_string(fmt.result) +
+                         " audio_fmt=" + std::to_string(fmt.audio_fmt) +
+                         " ch=" + std::to_string(fmt.channels) +
+                         " rate=" + std::to_string(fmt.sample_rate) +
+                         " bits=" + std::to_string(fmt.bits_per_sample) +
+                         " hex=[" + hex_dump + "]");
+                got_talk_resp = true;
+                break;
+            }
+        }
+        if (got_talk_resp) break;
+    }
+
+    if (!logged_in) {
+        close_sock(fd);
+        set_err(out_err, out_err_size, "Timed out waiting for login response (0x002A); seen=" + seen_tlvs);
+        return nullptr;
+    }
+    if (!got_talk_resp) {
+        close_sock(fd);
+        set_err(out_err, out_err_size, "Timed out waiting for onTalkingResp (0x014C); seen=" + seen_tlvs);
+        return nullptr;
+    }
+    if (out_fmt) *out_fmt = fmt;
+    if (fmt.result != 1) {
+        auto stop_pkt = build_talk_cmd_packet(2);
+        send_all(fd, stop_pkt.data(), stop_pkt.size());
+        close_sock(fd);
+        set_err(out_err, out_err_size, "Talkback rejected by camera: result=" + std::to_string(fmt.result));
+        return nullptr;
+    }
+
+    auto* c = new FscTalkbackClient();
+    c->fd = fd;
+    c->channel = cfg->channel;
+    c->alive.store(true);
+    c->stop_flag.store(false);
+    c->last_keepalive = std::chrono::steady_clock::now();
+    c->drain_thread = std::thread(&FscTalkbackClient::drain_loop, c);
+    return c;
+}
+
+int fsc_talkback_send_audio(FscTalkbackClient* client,
+                            const uint8_t* data,
+                            size_t len,
+                            uint32_t timestamp_ms) {
+    if (!client || !data || len == 0 || len > 65500) return 0;
+    if (!client->alive.load() || client->stop_flag.load()) return 0;
+
+    std::lock_guard<std::mutex> lock(client->send_mu);
+    if (!sock_is_valid(client->fd) || !client->alive.load()) return 0;
+
+    auto now = std::chrono::steady_clock::now();
+    if (std::chrono::duration<double>(now - client->last_keepalive).count() >= 25.0) {
+        auto ka = build_keepalive_packet(client->channel);
+        if (!send_all(client->fd, ka.data(), ka.size())) {
+            client->alive.store(false);
+            return 0;
+        }
+        client->last_keepalive = now;
+    }
+
+    const size_t total_size = 24 + len;
+    client->pkt_buf.resize(total_size);
+    uint8_t* p = client->pkt_buf.data();
+    write_be32(p, static_cast<uint32_t>(20 + len));
+    write_le32(p + 4, 0);
+    write_le16(p + 8, 0x0061);
+    write_le16(p + 10, 8);
+    p[12] = static_cast<uint8_t>((client->channel + 1) & 0xFF);
+    p[13] = 0;
+    p[14] = 0;
+    p[15] = 0;
+    write_le32(p + 16, timestamp_ms);
+    write_le16(p + 20, 0x0062);
+    write_le16(p + 22, static_cast<uint16_t>(len & 0xFFFF));
+    std::memcpy(p + 24, data, len);
+
+    if (!send_all(client->fd, p, total_size)) {
+        client->alive.store(false);
+        return 0;
+    }
+    return 1;
+}
+
+int fsc_talkback_is_alive(const FscTalkbackClient* client) {
+    return (client && client->alive.load() && !client->stop_flag.load()) ? 1 : 0;
+}
+
+void fsc_talkback_close(FscTalkbackClient* client) {
+    if (!client) return;
+    client->stop_flag.store(true);
+    {
+        std::lock_guard<std::mutex> lock(client->send_mu);
+        if (sock_is_valid(client->fd)) {
+            auto stop_pkt = build_talk_cmd_packet(2);
+            send_all(client->fd, stop_pkt.data(), stop_pkt.size());
+        }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    if (sock_is_valid(client->fd)) {
+        shutdown_sock(client->fd);
+    }
+    if (client->drain_thread.joinable()) {
+        client->drain_thread.join();
+    }
+    if (sock_is_valid(client->fd)) {
+        close_sock(client->fd);
+        client->fd = kInvalidSock;
+    }
+    client->alive.store(false);
+    delete client;
 }
 
 FscOwspClient* fsc_owsp_create(const FscConfig* cfg, const FscOwspCallbacks* cbs) {

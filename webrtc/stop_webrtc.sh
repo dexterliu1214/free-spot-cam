@@ -23,7 +23,10 @@ stop_pidfile cloudflared
 stop_pidfile gateway
 stop_pidfile go2rtc
 
-# Clean up any leftover on-demand feeders
+# Clean up any leftover on-demand feeders or talkback sessions
+pkill -TERM -x fsc_talkback 2>/dev/null || true
+sleep 0.4
+pkill -KILL -x fsc_talkback 2>/dev/null || true
 pkill -x fsc_owsp_feed 2>/dev/null || true
 rm -f "$SCRIPT_DIR/tunnel_url.txt"
 echo "Stopped WebRTC gateway services."

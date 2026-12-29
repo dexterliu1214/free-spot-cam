@@ -38,6 +38,47 @@
                    font-size:16px;font-weight:700;cursor:pointer;touch-action:none;user-select:none}
   #ptzPanel button:active{background:rgba(56,189,248,.45)}
   #ptzPanel button.small{font-size:12px;color:#cbd5e1}
+  #musicToggle{position:relative}
+  #musicToggle .mdot{position:absolute;top:5px;right:5px;width:7px;height:7px;border-radius:50%;
+                     background:#22c55e;box-shadow:0 0 8px #22c55e;display:none}
+  #musicToggle.playing .mdot{display:block}
+  #musicPanel{position:absolute;bottom:max(72px,calc(env(safe-area-inset-bottom) + 56px));left:50%;
+              transform:translateX(-50%);width:min(340px,calc(100vw - 24px));max-height:72vh;
+              display:none;flex-direction:column;gap:10px;padding:14px;border-radius:20px;z-index:15}
+  #musicPanel.open{display:flex}
+  .mp-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+  .mp-title{font-size:15px;font-weight:700;display:flex;align-items:center;gap:6px}
+  .mp-sub{font-size:12px;color:#94a3b8}
+  .mp-sub.live{color:#4ade80}
+  .mp-close{border:0;background:rgba(255,255,255,.1);color:#e2e8f0;width:28px;height:28px;
+            border-radius:50%;font-size:14px;cursor:pointer;display:flex;align-items:center;justify-content:center}
+  .mp-list{display:flex;flex-direction:column;gap:5px;max-height:210px;overflow-y:auto;padding-right:2px}
+  .mp-track{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;
+            border-radius:12px;background:rgba(255,255,255,.06);border:1px solid transparent;cursor:pointer;font-size:13px}
+  .mp-track:hover{background:rgba(255,255,255,.12)}
+  .mp-track.selected{border-color:rgba(56,189,248,.65);background:rgba(56,189,248,.16)}
+  .mp-track.playing{border-color:rgba(34,197,94,.7);background:rgba(34,197,94,.16)}
+  .mp-tname{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .mp-badge{font-size:10px;padding:2px 6px;border-radius:999px;background:rgba(255,255,255,.1);color:#cbd5e1;flex-shrink:0}
+  .mp-del{border:0;background:transparent;color:#94a3b8;cursor:pointer;padding:2px 6px;border-radius:8px;font-size:13px}
+  .mp-del:hover{background:rgba(239,68,68,.25);color:#fca5a5}
+  .mp-upload{border:1px dashed rgba(255,255,255,.25);background:transparent;color:#cbd5e1;border-radius:12px;
+             padding:8px 10px;font-size:12px;font-weight:600;cursor:pointer;width:100%}
+  .mp-upload:hover{background:rgba(255,255,255,.08);color:#fff}
+  .mp-row{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:13px}
+  .mp-vol{display:flex;align-items:center;gap:8px;flex:1}
+  .mp-vol input[type=range]{flex:1;accent-color:#38bdf8}
+  .mp-volval{width:38px;text-align:right;font-variant-numeric:tabular-nums;color:#cbd5e1;font-size:12px}
+  .mp-chip{border:1px solid rgba(255,255,255,.18);background:rgba(255,255,255,.06);color:#e2e8f0;
+           border-radius:10px;padding:5px 10px;font-size:12px;font-weight:600;cursor:pointer}
+  .mp-chip.on{background:rgba(56,189,248,.28);border-color:rgba(56,189,248,.7);color:#e0f2fe}
+  .mp-sel{background:rgba(255,255,255,.08);color:#f8fafc;border:1px solid rgba(255,255,255,.16);
+          border-radius:10px;padding:5px 8px;font-size:12px;outline:none}
+  .mp-sel option{background:#0f172a;color:#f8fafc}
+  .mp-action{border:0;border-radius:14px;padding:11px;font-size:14px;font-weight:700;cursor:pointer;
+             background:#0284c7;color:#fff;width:100%}
+  .mp-action.stop{background:#dc2626}
+  .mp-action:disabled{opacity:.5;cursor:not-allowed}
   #toast{position:absolute;top:max(58px,calc(env(safe-area-inset-top) + 46px));left:50%;transform:translateX(-50%);
          padding:7px 14px;border-radius:12px;font-size:13px;background:rgba(15,23,42,.88);
          border:1px solid rgba(255,255,255,.15);opacity:0;pointer-events:none;transition:opacity .2s}
@@ -82,6 +123,7 @@
       </div>
     </div>
     <button id="ptzToggle" class="ico" style="display:none" title="雲台控制">PTZ</button>
+    <button id="musicToggle" class="ico" title="音樂／搖籃曲" aria-label="音樂與搖籃曲">🎵<span class="mdot"></span></button>
     <button id="pipBtn" class="ico" style="display:none" title="子母畫面 (PiP)" aria-label="子母畫面">
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
         <rect x="2" y="4" width="20" height="16" rx="2"/>
@@ -101,6 +143,39 @@
     <div></div>
     <button data-cmd="down">▼</button>
     <div></div>
+  </div>
+
+  <div id="musicPanel" class="pill" role="dialog" aria-label="攝影機播音控制">
+    <div class="mp-head">
+      <div>
+        <div class="mp-title">🎵 攝影機播音</div>
+        <div id="musicStatus" class="mp-sub">未播放</div>
+      </div>
+      <button id="musicClose" class="mp-close" aria-label="關閉">✕</button>
+    </div>
+    <div id="musicList" class="mp-list"></div>
+    <button id="musicUploadBtn" class="mp-upload">＋ 上傳音樂檔（MP3 / M4A / WAV）</button>
+    <input id="musicFileInput" type="file" accept="audio/*,.mp3,.m4a,.wav,.aac,.ogg,.flac,.opus" style="display:none">
+    <div class="mp-row">
+      <span>音量</span>
+      <div class="mp-vol">
+        <input id="musicVol" type="range" min="0" max="100" value="35">
+        <span id="musicVolVal" class="mp-volval">35%</span>
+      </div>
+    </div>
+    <div class="mp-row">
+      <button id="musicLoopBtn" class="mp-chip on">循環播放：開</button>
+      <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:#cbd5e1">
+        定時
+        <select id="musicTimer" class="mp-sel">
+          <option value="0">不限</option>
+          <option value="15">15 分</option>
+          <option value="30" selected>30 分</option>
+          <option value="60">60 分</option>
+        </select>
+      </label>
+    </div>
+    <button id="musicActionBtn" class="mp-action">開始播放</button>
   </div>
 
   <div id="toast"></div>
@@ -539,8 +614,284 @@ async function loadInfo() {
   } catch (_) {}
 }
 
+// Music / Lullaby / White Noise Speaker Control (LAN OWSP Talkback)
+const musicToggle = document.getElementById('musicToggle');
+const musicPanel = document.getElementById('musicPanel');
+const musicClose = document.getElementById('musicClose');
+const musicStatusEl = document.getElementById('musicStatus');
+const musicListEl = document.getElementById('musicList');
+const musicUploadBtn = document.getElementById('musicUploadBtn');
+const musicFileInput = document.getElementById('musicFileInput');
+const musicVol = document.getElementById('musicVol');
+const musicVolVal = document.getElementById('musicVolVal');
+const musicLoopBtn = document.getElementById('musicLoopBtn');
+const musicTimer = document.getElementById('musicTimer');
+const musicActionBtn = document.getElementById('musicActionBtn');
+
+let audioState = {
+  playing: false,
+  track_id: '',
+  track_name: '',
+  volume: 35,
+  loop: true,
+  timer_min: 30,
+  remaining_sec: 0,
+  tracks: []
+};
+let selectedTrackId = 'preset:pink';
+let musicLoopEnabled = true;
+let musicVolTimer = null;
+let musicBusy = false;
+let musicRemainingLocal = 0;
+
+function fmtRemaining(sec) {
+  const s = Math.max(0, Math.floor(sec));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${m}:${String(r).padStart(2, '0')}`;
+}
+
+function renderMusicUI() {
+  musicToggle.classList.toggle('playing', !!audioState.playing);
+  if (audioState.playing) {
+    const tail = musicRemainingLocal > 0 ? ` · 剩餘 ${fmtRemaining(musicRemainingLocal)}` : '';
+    musicStatusEl.textContent = `播放中：${audioState.track_name || audioState.track_id}${tail}`;
+    musicStatusEl.classList.add('live');
+    musicActionBtn.textContent = '停止播放';
+    musicActionBtn.classList.add('stop');
+  } else {
+    musicStatusEl.textContent = '未播放';
+    musicStatusEl.classList.remove('live');
+    musicActionBtn.textContent = '開始播放';
+    musicActionBtn.classList.remove('stop');
+  }
+  musicActionBtn.disabled = musicBusy;
+  musicLoopBtn.classList.toggle('on', musicLoopEnabled);
+  musicLoopBtn.textContent = musicLoopEnabled ? '循環播放：開' : '循環播放：關';
+
+  musicListEl.innerHTML = '';
+  const tracks = audioState.tracks || [];
+  if (tracks.length > 0 && !tracks.some(t => t.id === selectedTrackId)) {
+    selectedTrackId = tracks[0].id;
+  }
+  for (const t of tracks) {
+    const row = document.createElement('div');
+    row.className = 'mp-track';
+    if (audioState.playing && audioState.track_id === t.id) row.classList.add('playing');
+    else if (selectedTrackId === t.id) row.classList.add('selected');
+
+    const nameSpan = document.createElement('span');
+    nameSpan.className = 'mp-tname';
+    nameSpan.textContent = t.name;
+    row.appendChild(nameSpan);
+
+    if (t.kind === 'preset') {
+      const b = document.createElement('span');
+      b.className = 'mp-badge';
+      b.textContent = '內建';
+      row.appendChild(b);
+    } else {
+      const del = document.createElement('button');
+      del.className = 'mp-del';
+      del.title = '刪除';
+      del.textContent = '🗑';
+      del.addEventListener('click', async (ev) => {
+        ev.stopPropagation();
+        if (!confirm(`確定刪除「${t.name}」？`)) return;
+        try {
+          const r = await fetch('/api/audio/delete', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({track: t.id})
+          });
+          const d = await r.json().catch(() => ({}));
+          if (!d.ok) { toast(d.error || '刪除失敗'); return; }
+          applyAudioState(d);
+          toast('已刪除音檔');
+        } catch (e) {
+          toast('刪除失敗');
+        }
+      });
+      row.appendChild(del);
+    }
+
+    row.addEventListener('click', () => {
+      selectedTrackId = t.id;
+      if (audioState.playing && audioState.track_id !== t.id) {
+        startMusicTrack(t.id);
+      } else {
+        renderMusicUI();
+      }
+    });
+    musicListEl.appendChild(row);
+  }
+}
+
+function applyAudioState(d) {
+  audioState = d;
+  if (d.playing && d.track_id) selectedTrackId = d.track_id;
+  if (typeof d.volume === 'number') {
+    musicVol.value = String(d.volume);
+    musicVolVal.textContent = `${d.volume}%`;
+  }
+  if (d.playing && typeof d.loop === 'boolean') musicLoopEnabled = d.loop;
+  musicRemainingLocal = d.remaining_sec || 0;
+  renderMusicUI();
+}
+
+async function loadAudioStatus() {
+  try {
+    const r = await fetch('/api/audio/status');
+    if (r.status === 401) return;
+    const d = await r.json().catch(() => ({}));
+    if (d.ok) applyAudioState(d);
+  } catch (_) {}
+}
+
+async function startMusicTrack(trackId) {
+  if (musicBusy) return;
+  musicBusy = true;
+  renderMusicUI();
+  try {
+    const r = await fetch('/api/audio/play', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        track: trackId,
+        volume: Number(musicVol.value),
+        loop: musicLoopEnabled,
+        timer_min: Number(musicTimer.value)
+      })
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!d.ok) {
+      toast('播音失敗：' + (d.error || r.status));
+    } else {
+      applyAudioState(d);
+      toast(`開始播放：${d.track_name}`);
+    }
+  } catch (e) {
+    toast('播音連線錯誤');
+  } finally {
+    musicBusy = false;
+    renderMusicUI();
+  }
+}
+
+async function stopMusic() {
+  if (musicBusy) return;
+  musicBusy = true;
+  renderMusicUI();
+  try {
+    const r = await fetch('/api/audio/stop', {method: 'POST'});
+    const d = await r.json().catch(() => ({}));
+    if (d.ok) {
+      applyAudioState(d);
+      toast('已停止播音');
+    }
+  } catch (_) {
+    toast('停止失敗');
+  } finally {
+    musicBusy = false;
+    renderMusicUI();
+  }
+}
+
+musicToggle.addEventListener('click', (e) => {
+  e.stopPropagation();
+  const willOpen = !musicPanel.classList.contains('open');
+  musicPanel.classList.toggle('open', willOpen);
+  musicToggle.classList.toggle('active', willOpen);
+  if (willOpen) loadAudioStatus();
+});
+musicClose.addEventListener('click', () => {
+  musicPanel.classList.remove('open');
+  musicToggle.classList.remove('active');
+});
+document.addEventListener('click', (e) => {
+  if (musicPanel.classList.contains('open') &&
+      !musicPanel.contains(e.target) &&
+      e.target !== musicToggle &&
+      !musicToggle.contains(e.target)) {
+    musicPanel.classList.remove('open');
+    musicToggle.classList.remove('active');
+  }
+});
+
+musicLoopBtn.addEventListener('click', () => {
+  musicLoopEnabled = !musicLoopEnabled;
+  renderMusicUI();
+});
+
+musicVol.addEventListener('input', () => {
+  const v = Number(musicVol.value);
+  musicVolVal.textContent = `${v}%`;
+  clearTimeout(musicVolTimer);
+  musicVolTimer = setTimeout(async () => {
+    try {
+      await fetch('/api/audio/volume', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({volume: v})
+      });
+    } catch (_) {}
+  }, 150);
+});
+
+musicActionBtn.addEventListener('click', () => {
+  if (audioState.playing) stopMusic();
+  else startMusicTrack(selectedTrackId);
+});
+
+musicUploadBtn.addEventListener('click', () => musicFileInput.click());
+musicFileInput.addEventListener('change', async () => {
+  const file = musicFileInput.files && musicFileInput.files[0];
+  musicFileInput.value = '';
+  if (!file) return;
+  if (file.size > 25 * 1024 * 1024) {
+    toast('檔案超過 25 MB 上限');
+    return;
+  }
+  musicUploadBtn.disabled = true;
+  musicUploadBtn.textContent = '上傳中…';
+  try {
+    const r = await fetch(`/api/audio/upload?name=${encodeURIComponent(file.name)}`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/octet-stream'},
+      body: file
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!d.ok) {
+      toast(d.error || '上傳失敗');
+    } else {
+      if (d.uploaded_id) selectedTrackId = d.uploaded_id;
+      applyAudioState(d);
+      toast(`已上傳：${file.name}`);
+    }
+  } catch (_) {
+    toast('上傳失敗');
+  } finally {
+    musicUploadBtn.disabled = false;
+    musicUploadBtn.textContent = '＋ 上傳音樂檔（MP3 / M4A / WAV）';
+  }
+});
+
+setInterval(() => {
+  if (audioState.playing && musicRemainingLocal > 0) {
+    musicRemainingLocal = Math.max(0, musicRemainingLocal - 1);
+    musicStatusEl.textContent = `播放中：${audioState.track_name || audioState.track_id} · 剩餘 ${fmtRemaining(musicRemainingLocal)}`;
+  }
+}, 1000);
+
+setInterval(() => {
+  if (musicPanel.classList.contains('open') || audioState.playing) {
+    loadAudioStatus();
+  }
+}, 5000);
+
 updateVolUI();
 loadInfo();
+loadAudioStatus();
 connectStream();
 </script>
 </body>
