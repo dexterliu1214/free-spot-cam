@@ -642,7 +642,7 @@ class SpotCamCloudPtz:
 
 # MARK: - Camera Speaker Audio Manager (LAN OWSP Talkback)
 
-MAX_AUDIO_UPLOAD_BYTES = 25 * 1024 * 1024
+MAX_AUDIO_UPLOAD_BYTES = 200 * 1024 * 1024
 ALLOWED_AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac", ".opus"}
 
 BUILTIN_AUDIO_PRESETS = [
@@ -1045,24 +1045,39 @@ class SpeakerAudioManager:
         threading.Thread(target=watchdog, daemon=True).start()
         return True, self.get_status()
 
-    def save_upload(self, raw_name: str, data: bytes) -> Tuple[bool, dict]:
+    def prepare_upload(self, raw_name: str) -> Tuple[Optional[str], Optional[Path], Optional[Path], str]:
         fname = sanitize_audio_filename(raw_name)
         if not fname:
-            return False, {"ok": False, "error": "不支援的檔名或格式（支援 MP3 / WAV / M4A / AAC / OGG / FLAC / OPUS）"}
-        if not data:
-            return False, {"ok": False, "error": "檔案是空的"}
-        if len(data) > MAX_AUDIO_UPLOAD_BYTES:
-            return False, {"ok": False, "error": "檔案超過 25 MB 上限"}
+            return None, None, None, "不支援的檔名或格式（支援 MP3 / WAV / M4A / AAC / OGG / FLAC / OPUS）"
         dest = (self.music_dir / fname).resolve()
         if dest.parent != self.music_dir.resolve():
-            return False, {"ok": False, "error": "無效的儲存路徑"}
-        tmp = dest.with_suffix(dest.suffix + ".tmp")
-        tmp.write_bytes(data)
+            return None, None, None, "無效的儲存路徑"
+        tmp = self.music_dir / f".upload_{secrets.token_hex(8)}.tmp"
+        return fname, dest, tmp, ""
+
+    def finalize_upload(self, fname: str, dest: Path, tmp: Path, size_bytes: int) -> Tuple[bool, dict]:
+        if size_bytes <= 0:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False, {"ok": False, "error": "檔案是空的"}
         os.replace(tmp, dest)
-        print(f"[talkback] Uploaded audio track: {fname} ({len(data)} bytes)", flush=True)
+        print(f"[talkback] Uploaded audio track: {fname} ({size_bytes} bytes)", flush=True)
         status = self.get_status()
         status["uploaded_id"] = f"file:{fname}"
         return True, status
+
+    def save_upload(self, raw_name: str, data: bytes) -> Tuple[bool, dict]:
+        fname, dest, tmp, err = self.prepare_upload(raw_name)
+        if not fname or not dest or not tmp:
+            return False, {"ok": False, "error": err}
+        if not data:
+            return False, {"ok": False, "error": "檔案是空的"}
+        if len(data) > MAX_AUDIO_UPLOAD_BYTES:
+            return False, {"ok": False, "error": "檔案超過 200 MB 上限"}
+        tmp.write_bytes(data)
+        return self.finalize_upload(fname, dest, tmp, len(data))
 
     def delete_file(self, track_id: str) -> Tuple[bool, dict]:
         if not track_id or not track_id.startswith("file:"):
@@ -1257,6 +1272,71 @@ async def read_http_body(
     return bytes(buf)
 
 
+async def stream_http_body_to_file(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    headers: Dict[str, str],
+    dest_tmp: Path,
+    max_bytes: int,
+    chunk_timeout: float,
+) -> int:
+    if headers.get("expect", "").lower() == "100-continue":
+        writer.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+        await writer.drain()
+
+    te = headers.get("transfer-encoding", "").lower()
+    written = 0
+    if "chunked" in te:
+        with open(dest_tmp, "wb") as fh:
+            while True:
+                line = await asyncio.wait_for(reader.readline(), timeout=chunk_timeout)
+                if not line:
+                    break
+                size_tok = line.split(b";", 1)[0].strip()
+                if not size_tok:
+                    continue
+                chunk_size = int(size_tok, 16)
+                if chunk_size == 0:
+                    while True:
+                        trl = await asyncio.wait_for(reader.readline(), timeout=chunk_timeout)
+                        if not trl or trl in (b"\r\n", b"\n"):
+                            break
+                    break
+                if written + chunk_size > max_bytes:
+                    raise PayloadTooLargeError()
+                rem = chunk_size
+                while rem > 0:
+                    data = await asyncio.wait_for(reader.read(min(65536, rem)), timeout=chunk_timeout)
+                    if not data:
+                        raise EOFError(f"Incomplete chunk: got {chunk_size - rem}/{chunk_size}")
+                    fh.write(data)
+                    rem -= len(data)
+                    written += len(data)
+                await asyncio.wait_for(reader.readexactly(2), timeout=chunk_timeout)
+        return written
+
+    cl_str = headers.get("content-length", "0")
+    try:
+        content_len = max(0, int(cl_str))
+    except ValueError:
+        content_len = 0
+    if content_len == 0:
+        dest_tmp.write_bytes(b"")
+        return 0
+    if content_len > max_bytes:
+        raise PayloadTooLargeError()
+    rem = content_len
+    with open(dest_tmp, "wb") as fh:
+        while rem > 0:
+            data = await asyncio.wait_for(reader.read(min(65536, rem)), timeout=chunk_timeout)
+            if not data:
+                raise EOFError(f"Incomplete body: got {written}/{content_len}")
+            fh.write(data)
+            rem -= len(data)
+            written += len(data)
+    return written
+
+
 class WebGateway:
     def __init__(
         self,
@@ -1358,37 +1438,79 @@ class WebGateway:
         authed = bool(authed_device_id)
 
         is_audio_upload = (method == "POST" and path == "/api/audio/upload")
-        if is_audio_upload and not authed:
-            await send_json(writer, {"ok": False, "error": "Unauthorized"}, 401, "Unauthorized")
-            writer.close()
-            return
-
-        max_body = MAX_AUDIO_UPLOAD_BYTES if is_audio_upload else 1_048_576
-        chunk_timeout = 30.0 if is_audio_upload else 15.0
-        try:
-            body = await read_http_body(reader, writer, headers, max_body, chunk_timeout)
-        except PayloadTooLargeError:
-            if is_audio_upload:
-                print(
-                    f"[talkback] Upload rejected (too large): cl={headers.get('content-length', '')} "
-                    f"te={headers.get('transfer-encoding', '')}",
-                    flush=True,
+        if is_audio_upload:
+            if not authed:
+                await send_json(writer, {"ok": False, "error": "Unauthorized"}, 401, "Unauthorized")
+                writer.close()
+                return
+            qs = urllib.parse.parse_qs(parsed.query)
+            raw_name = (qs.get("name") or [""])[0]
+            fname, dest_path, tmp_path, prep_err = self.audio.prepare_upload(raw_name)
+            if not fname or not dest_path or not tmp_path:
+                await send_json(writer, {"ok": False, "error": prep_err}, 400, "Bad Request")
+                writer.close()
+                return
+            try:
+                written = await stream_http_body_to_file(
+                    reader, writer, headers, tmp_path, MAX_AUDIO_UPLOAD_BYTES, 30.0
                 )
-            await send_json(
-                writer,
-                {"ok": False, "error": "檔案超過 25 MB 上限" if is_audio_upload else "Payload too large"},
-                413,
-                "Payload Too Large",
-            )
-            writer.close()
-            return
-        except Exception as exc:
-            if is_audio_upload:
+            except PayloadTooLargeError:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
                 print(
-                    f"[talkback] Upload body read failed: {exc} "
+                    f"[talkback] Upload rejected (too large): name={raw_name!r} "
                     f"cl={headers.get('content-length', '')} te={headers.get('transfer-encoding', '')}",
                     flush=True,
                 )
+                await send_json(writer, {"ok": False, "error": "檔案超過 200 MB 上限"}, 413, "Payload Too Large")
+                writer.close()
+                return
+            except Exception as exc:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                print(
+                    f"[talkback] Upload stream failed: name={raw_name!r} err={exc} "
+                    f"cl={headers.get('content-length', '')} te={headers.get('transfer-encoding', '')}",
+                    flush=True,
+                )
+                writer.close()
+                return
+
+            try:
+                ok, res = await asyncio.to_thread(self.audio.finalize_upload, fname, dest_path, tmp_path, written)
+                if not ok:
+                    print(
+                        f"[talkback] Upload finalize failed name={raw_name!r} bytes={written} "
+                        f"te={headers.get('transfer-encoding', '')!r} cl={headers.get('content-length', '')!r} "
+                        f"err={res.get('error', '')}",
+                        flush=True,
+                    )
+                await send_json(writer, res, 200 if ok else 400, "OK" if ok else "Bad Request")
+            except Exception as exc:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                await send_json(writer, {"ok": False, "error": f"儲存失敗: {exc}"}, 500, "Internal Server Error")
+            finally:
+                try:
+                    writer.close()
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+            return
+
+        try:
+            body = await read_http_body(reader, writer, headers, 1_048_576, 15.0)
+        except PayloadTooLargeError:
+            await send_json(writer, {"ok": False, "error": "Payload too large"}, 413, "Payload Too Large")
+            writer.close()
+            return
+        except Exception:
             writer.close()
             return
 
@@ -1597,20 +1719,6 @@ class WebGateway:
                     return
                 res = await asyncio.to_thread(self.audio.set_volume, int(d.get("volume", 35)))
                 await send_json(writer, res)
-                return
-
-            if method == "POST" and path == "/api/audio/upload":
-                qs = urllib.parse.parse_qs(parsed.query)
-                raw_name = (qs.get("name") or [""])[0]
-                ok, res = await asyncio.to_thread(self.audio.save_upload, raw_name, body)
-                if not ok:
-                    print(
-                        f"[talkback] Upload failed name={raw_name!r} bytes={len(body)} "
-                        f"te={headers.get('transfer-encoding', '')!r} cl={headers.get('content-length', '')!r} "
-                        f"err={res.get('error', '')}",
-                        flush=True,
-                    )
-                await send_json(writer, res, 200 if ok else 400, "OK" if ok else "Bad Request")
                 return
 
             if method == "POST" and path == "/api/audio/delete":

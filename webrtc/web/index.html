@@ -899,10 +899,10 @@ musicFileInput.addEventListener('change', () => {
     toast('檔案是空的');
     return;
   }
-  if (file.size > 25 * 1024 * 1024) {
+  if (file.size > 200 * 1024 * 1024) {
     musicFileInput.value = '';
-    showUploadMsg('err', `✕ 檔案過大（${fmtMB(file.size)}），上限為 25 MB`);
-    toast('檔案超過 25 MB 上限');
+    showUploadMsg('err', `✕ 檔案過大（${fmtMB(file.size)}），上限為 200 MB`);
+    toast('檔案超過 200 MB 上限');
     return;
   }
 
@@ -929,7 +929,7 @@ musicFileInput.addEventListener('change', () => {
 
   xhr.open('POST', `/api/audio/upload?name=${encodeURIComponent(file.name)}`);
   xhr.setRequestHeader('Content-Type', 'application/octet-stream');
-  xhr.timeout = 180000;
+  xhr.timeout = 900000;
 
   xhr.upload.onprogress = (ev) => {
     if (ev.lengthComputable && ev.total > 0) {
