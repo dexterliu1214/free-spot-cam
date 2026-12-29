@@ -649,6 +649,7 @@ BUILTIN_AUDIO_PRESETS = [
     {
         "id": "preset:pink",
         "name": "粉紅噪音（柔和助眠）",
+        "label": "PINK NOISE",
         "kind": "preset",
         "filter": "anoisesrc=color=pink:sample_rate=8000:amplitude=0.45",
         "af": "highpass=f=120,lowpass=f=2600",
@@ -656,6 +657,7 @@ BUILTIN_AUDIO_PRESETS = [
     {
         "id": "preset:brown",
         "name": "褐噪音（低沉雨聲感）",
+        "label": "BROWN NOISE",
         "kind": "preset",
         "filter": "anoisesrc=color=brown:sample_rate=8000:amplitude=0.55",
         "af": "highpass=f=100,lowpass=f=2000",
@@ -663,6 +665,7 @@ BUILTIN_AUDIO_PRESETS = [
     {
         "id": "preset:white",
         "name": "白噪音（輕柔噓聲）",
+        "label": "WHITE NOISE",
         "kind": "preset",
         "filter": "anoisesrc=color=white:sample_rate=8000:amplitude=0.32",
         "af": "highpass=f=150,lowpass=f=2800",
@@ -670,11 +673,20 @@ BUILTIN_AUDIO_PRESETS = [
     {
         "id": "preset:lullaby",
         "name": "溫柔八音盒（小星星）",
+        "label": "TWINKLE LULLABY",
         "kind": "preset",
         "wav": "twinkle_musicbox.wav",
         "af": "highpass=f=100,lowpass=f=3400",
     },
 ]
+
+
+def _ascii_track_label(stem: str, idx: int) -> str:
+    ascii_only = "".join(ch if 32 <= ord(ch) < 127 else " " for ch in (stem or ""))
+    alnum_count = sum(1 for ch in ascii_only if ch.isalnum())
+    if alnum_count >= 2:
+        return sanitize_ascii_label(ascii_only, f"CUSTOM TRACK {idx}")
+    return f"CUSTOM TRACK {idx}"
 
 
 def _synthesize_musicbox_wav(out_path: Path) -> None:
@@ -785,11 +797,15 @@ class SpeakerAudioManager:
         return wav_path
 
     def list_tracks(self) -> List[dict]:
-        tracks = [{"id": p["id"], "name": p["name"], "kind": "preset"} for p in BUILTIN_AUDIO_PRESETS]
+        tracks = [
+            {"id": p["id"], "name": p["name"], "label": p["label"], "kind": "preset"}
+            for p in BUILTIN_AUDIO_PRESETS
+        ]
         try:
             files = sorted(self.music_dir.iterdir(), key=lambda x: x.name.lower())
         except OSError:
             files = []
+        custom_idx = 1
         for f in files:
             if not f.is_file() or f.name.startswith("."):
                 continue
@@ -803,11 +819,13 @@ class SpeakerAudioManager:
                 {
                     "id": f"file:{f.name}",
                     "name": f.stem,
+                    "label": _ascii_track_label(f.stem, custom_idx),
                     "filename": f.name,
                     "size": sz,
                     "kind": "file",
                 }
             )
+            custom_idx += 1
         return tracks
 
     def get_status(self) -> dict:
@@ -815,17 +833,25 @@ class SpeakerAudioManager:
             remaining = 0
             if self.playing and self.stop_at > 0:
                 remaining = max(0, int(math.ceil(self.stop_at - time.time())))
+            tracks = self.list_tracks()
+            track_label = ""
+            if self.track_id:
+                for t in tracks:
+                    if t["id"] == self.track_id:
+                        track_label = t.get("label", "")
+                        break
             return {
                 "ok": True,
                 "playing": self.playing,
                 "track_id": self.track_id,
                 "track_name": self.track_name,
+                "track_label": track_label,
                 "volume": self.volume,
                 "loop": self.loop,
                 "timer_min": self.timer_min,
                 "remaining_sec": remaining,
                 "last_error": self.last_error,
-                "tracks": self.list_tracks(),
+                "tracks": tracks,
             }
 
     def set_volume(self, vol: int) -> dict:
@@ -1559,6 +1585,36 @@ class WebGateway:
                     if ok:
                         print(f"[devices] Revoked device {dev_id} from Pi touchscreen", flush=True)
                     await send_json(writer, {"ok": ok}, 200 if ok else 404, "OK" if ok else "Not Found")
+                    return
+                if method == "GET" and path == "/internal/audio/status":
+                    st = await asyncio.to_thread(self.audio.get_status)
+                    await send_json(writer, st)
+                    return
+                if method == "POST" and path == "/internal/audio/play":
+                    try:
+                        d = json.loads(body.decode("utf-8") or "{}")
+                    except Exception:
+                        await send_json(writer, {"ok": False, "error": "Invalid JSON"}, 400, "Bad Request")
+                        return
+                    track = str(d.get("track", ""))
+                    volume = int(d.get("volume", 35))
+                    loop = bool(d.get("loop", True))
+                    timer_min = int(d.get("timer_min", 0))
+                    ok, res = await asyncio.to_thread(self.audio.play, track, volume, loop, timer_min)
+                    await send_json(writer, res, 200 if ok else 502, "OK" if ok else "Bad Gateway")
+                    return
+                if method == "POST" and path == "/internal/audio/stop":
+                    st = await asyncio.to_thread(self.audio.stop)
+                    await send_json(writer, st)
+                    return
+                if method == "POST" and path == "/internal/audio/volume":
+                    try:
+                        d = json.loads(body.decode("utf-8") or "{}")
+                    except Exception:
+                        await send_json(writer, {"ok": False, "error": "Invalid JSON"}, 400, "Bad Request")
+                        return
+                    res = await asyncio.to_thread(self.audio.set_volume, int(d.get("volume", 35)))
+                    await send_json(writer, res)
                     return
                 await send_json(writer, {"ok": False, "error": "Not found"}, 404, "Not Found")
                 return

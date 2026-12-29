@@ -1244,6 +1244,7 @@ struct IconSet {
     SDL_Texture* minus = nullptr;
     SDL_Texture* update = nullptr;
     SDL_Texture* devices = nullptr;
+    SDL_Texture* music = nullptr;
 
     template <typename Fn>
     static SDL_Texture* bake(SDL_Renderer* r, int sz, Fn sdf) {
@@ -1393,6 +1394,15 @@ struct IconSet {
             float l3 = sd_segment(x, y, -0.18f,  0.40f, 0.56f,  0.40f) - 0.085f;
             return std::min({d1, d2, d3, l1, l2, l3});
         });
+        music = bake(r, kSz, [](float x, float y) {
+            // Clean beamed eighth-note icon
+            float n1 = sd_circle(x, y, -0.34f, 0.44f, 0.19f);
+            float n2 = sd_circle(x, y,  0.34f, 0.30f, 0.19f);
+            float s1 = sd_segment(x, y, -0.19f, 0.40f, -0.19f, -0.44f) - 0.068f;
+            float s2 = sd_segment(x, y,  0.49f, 0.26f,  0.49f, -0.58f) - 0.068f;
+            float bm = sd_segment(x, y, -0.19f, -0.44f,  0.49f, -0.58f) - 0.105f;
+            return std::min({n1, n2, s1, s2, bm});
+        });
     }
 
     void destroy() {
@@ -1400,7 +1410,7 @@ struct IconSet {
         kill(speaker_mute); kill(speaker_low); kill(speaker_mid); kill(speaker_high);
         kill(ptz); kill(full_enter); kill(full_exit); kill(account); kill(close_x);
         kill(home); kill(chev_up); kill(chev_down); kill(chev_left); kill(chev_right);
-        kill(plus); kill(minus); kill(update); kill(devices);
+        kill(plus); kill(minus); kill(update); kill(devices); kill(music);
     }
 };
 
@@ -1433,12 +1443,14 @@ enum class HudButtonId {
     PtzToggle = 18,
     Update = 19,
     Devices = 20,
+    Music = 21,
 };
 
 struct HudLayout {
     SDL_Rect top_bar {};
     SDL_Rect bottom_dock {};
     SDL_Rect btn_ptz_toggle {};
+    SDL_Rect btn_music {};
     SDL_Rect btn_update {};
     SDL_Rect btn_devices {};
     SDL_Rect btn_setup {};
@@ -1481,8 +1493,8 @@ HudLayout compute_hud_layout(int out_w, int out_h, bool has_ptz) {
     const int dock_h = (out_h >= 400) ? 68 : 58;
     const int pad = 10;
     const int gap = 12;
-    const int count = has_ptz ? 3 : 2;
-    const int bw = (out_w >= 700) ? 76 : 62;
+    const int count = has_ptz ? 4 : 3;
+    const int bw = (out_w >= 700) ? 74 : 58;
     const int bh = dock_h - 16;
     const int dock_w = pad * 2 + bw * count + gap * (count - 1);
     const int dock_x = (out_w - dock_w) / 2;
@@ -1497,6 +1509,7 @@ HudLayout compute_hud_layout(int out_w, int out_h, bool has_ptz) {
     } else {
         l.btn_ptz_toggle = SDL_Rect {};
     }
+    l.btn_music = SDL_Rect {bx + (bw + gap) * col++, by, bw, bh};
     l.btn_full = SDL_Rect {bx + (bw + gap) * col++, by, bw, bh};
 
     {
@@ -1558,6 +1571,7 @@ void draw_hud_overlay(SDL_Renderer* r, const HudLayout& l, const IconSet& icons,
                       bool is_fullscreen,
                       bool update_available,
                       bool devices_open,
+                      bool music_modal_open, bool music_playing,
                       bool setup_active, const std::string& setup_url,
                       const QrCode* setup_qr,
                       HudButtonId pressed_btn, bool flash_active,
@@ -1663,6 +1677,15 @@ void draw_hud_overlay(SDL_Renderer* r, const HudLayout& l, const IconSet& icons,
     draw_icon_btn(l.btn_mute, spk_icon, 32, vol_btn_active, vol_btn_bg, vol_btn_bd, HudButtonId::Mute);
     if (l.has_ptz) {
         draw_icon_btn(l.btn_ptz_toggle, icons.ptz, 32, ptz_panel_open, active_bg, active_bd, HudButtonId::PtzToggle);
+    }
+    const SDL_Color music_on_bg {22, 163, 74, 238};
+    const SDL_Color music_on_bd {134, 239, 172, 255};
+    draw_icon_btn(l.btn_music, icons.music, 30, music_playing || music_modal_open,
+                  music_playing ? music_on_bg : active_bg,
+                  music_playing ? music_on_bd : active_bd,
+                  HudButtonId::Music);
+    if (music_playing) {
+        draw_status_dot(r, l.btn_music.x + l.btn_music.w - 11, l.btn_music.y + 11, 4, SDL_Color{134, 239, 172, 255});
     }
     draw_icon_btn(l.btn_full, is_fullscreen ? icons.full_exit : icons.full_enter, 28, false, active_bg, active_bd, HudButtonId::Fullscreen);
 
@@ -1843,10 +1866,38 @@ static int simple_json_int(const std::string& json, const std::string& key, int 
     return std::atoi(json.c_str() + pos + 1);
 }
 
-static std::string local_http_request(int port, const std::string& method, const std::string& path, const std::string& body) {
+static bool simple_json_bool(const std::string& json, const std::string& key, bool def = false) {
+    std::string pat = "\"" + key + "\"";
+    size_t pos = json.find(pat);
+    if (pos == std::string::npos) return def;
+    pos = json.find(':', pos + pat.size());
+    if (pos == std::string::npos) return def;
+    while (pos + 1 < json.size() && (json[pos + 1] == ' ' || json[pos + 1] == '\t')) ++pos;
+    if (json.compare(pos + 1, 4, "true") == 0) return true;
+    if (json.compare(pos + 1, 5, "false") == 0) return false;
+    return def;
+}
+
+static std::string json_escape_str(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 4);
+    for (unsigned char c : s) {
+        if (c == '"') out += "\\\"";
+        else if (c == '\\') out += "\\\\";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (c < 0x20) continue;
+        else out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
+
+static std::string local_http_request(int port, const std::string& method, const std::string& path,
+                                      const std::string& body, int timeout_sec = 2) {
     int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return "";
-    struct timeval tv {1, 0};
+    struct timeval tv {std::max(1, timeout_sec), 0};
     ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     struct sockaddr_in addr {};
@@ -1874,8 +1925,8 @@ static std::string local_http_request(int port, const std::string& method, const
         off += static_cast<size_t>(n);
     }
     std::string resp;
-    char buf[1024];
-    while (resp.size() < 16384) {
+    char buf[2048];
+    while (resp.size() < 65536) {
         ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
         if (n <= 0) break;
         resp.append(buf, static_cast<size_t>(n));
@@ -2167,6 +2218,481 @@ static void draw_devices_modal(SDL_Renderer* r, int out_w, int out_h,
     SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_NONE);
 }
 
+// MARK: - Camera Speaker Music Modal (syncs with local gateway 127.0.0.1:8088/internal/audio/*)
+
+struct MusicTrack {
+    std::string id;
+    std::string label;
+    bool is_preset = false;
+};
+
+struct MusicState {
+    bool reachable = false;
+    bool playing = false;
+    bool busy = false;
+    std::string track_id;
+    std::string track_label;
+    int volume = 35;
+    bool loop = true;
+    int timer_min = 30;
+    int remaining_sec = 0;
+    std::vector<MusicTrack> tracks;
+};
+
+static bool parse_music_state(const std::string& json, MusicState& out) {
+    if (json.empty() ||
+        (json.find("\"ok\": true") == std::string::npos &&
+         json.find("\"ok\":true") == std::string::npos)) {
+        return false;
+    }
+    out.reachable = true;
+    out.playing = simple_json_bool(json, "playing", false);
+    out.track_id = simple_json_str(json, "track_id");
+    out.track_label = simple_json_str(json, "track_label");
+    out.volume = std::max(0, std::min(100, simple_json_int(json, "volume", 35)));
+    out.loop = simple_json_bool(json, "loop", true);
+    out.timer_min = simple_json_int(json, "timer_min", 0);
+    out.remaining_sec = std::max(0, simple_json_int(json, "remaining_sec", 0));
+
+    out.tracks.clear();
+    size_t arr = json.find("\"tracks\"");
+    if (arr != std::string::npos) {
+        size_t pos = json.find('[', arr);
+        if (pos != std::string::npos) {
+            ++pos;
+            while (pos < json.size()) {
+                size_t os = json.find('{', pos);
+                size_t ae = json.find(']', pos);
+                if (os == std::string::npos || (ae != std::string::npos && ae < os)) break;
+                int depth = 0;
+                bool in_str = false;
+                size_t oe = std::string::npos;
+                for (size_t i = os; i < json.size(); ++i) {
+                    char c = json[i];
+                    if (in_str) {
+                        if (c == '\\') { ++i; continue; }
+                        if (c == '"') in_str = false;
+                        continue;
+                    }
+                    if (c == '"') in_str = true;
+                    else if (c == '{') ++depth;
+                    else if (c == '}') {
+                        --depth;
+                        if (depth == 0) { oe = i; break; }
+                    }
+                }
+                if (oe == std::string::npos) break;
+                std::string obj = json.substr(os, oe - os + 1);
+                MusicTrack t;
+                t.id = simple_json_str(obj, "id");
+                t.label = simple_json_str(obj, "label");
+                t.is_preset = (simple_json_str(obj, "kind") == "preset");
+                if (t.label.empty()) t.label = t.is_preset ? "PRESET" : "CUSTOM TRACK";
+                if (!t.id.empty()) out.tracks.push_back(std::move(t));
+                pos = oe + 1;
+            }
+        }
+    }
+    return true;
+}
+
+class MusicBridge {
+public:
+    MusicBridge(int port, SharedState& toast_state) : port_(port), toast_state_(toast_state) {}
+    ~MusicBridge() { stop(); }
+
+    void start() {
+        stop_flag_.store(false);
+        if (!worker_.joinable()) {
+            worker_ = std::thread(&MusicBridge::loop, this);
+        }
+    }
+
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            stop_flag_.store(true);
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) worker_.join();
+    }
+
+    void set_fast_poll(bool fast) {
+        fast_poll_.store(fast);
+        if (fast) request_refresh();
+    }
+
+    void request_refresh() {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            refresh_requested_ = true;
+        }
+        cv_.notify_one();
+    }
+
+    MusicState snapshot() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return state_;
+    }
+
+    void play(const std::string& track_id, int volume, bool loop, int timer_min) {
+        Cmd c;
+        c.kind = CmdKind::Play;
+        c.track_id = track_id;
+        c.volume = std::max(0, std::min(100, volume));
+        c.loop = loop;
+        c.timer_min = timer_min;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            state_.busy = true;
+            queue_.push_back(std::move(c));
+        }
+        cv_.notify_one();
+    }
+
+    void stop_playback() {
+        Cmd c;
+        c.kind = CmdKind::Stop;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            state_.busy = true;
+            queue_.push_back(std::move(c));
+        }
+        cv_.notify_one();
+    }
+
+    void set_volume(int vol) {
+        int clamped = std::max(0, std::min(100, vol));
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            state_.volume = clamped;
+            for (auto& existing : queue_) {
+                if (existing.kind == CmdKind::Volume) {
+                    existing.volume = clamped;
+                    cv_.notify_one();
+                    return;
+                }
+            }
+            Cmd c;
+            c.kind = CmdKind::Volume;
+            c.volume = clamped;
+            queue_.push_back(std::move(c));
+        }
+        cv_.notify_one();
+    }
+
+private:
+    enum class CmdKind { Play, Stop, Volume };
+    struct Cmd {
+        CmdKind kind = CmdKind::Volume;
+        std::string track_id;
+        int volume = 35;
+        bool loop = true;
+        int timer_min = 30;
+    };
+
+    void exec_refresh() {
+        std::string resp = local_http_request(port_, "GET", "/internal/audio/status", "", 2);
+        MusicState next;
+        bool ok = parse_music_state(resp, next);
+        std::lock_guard<std::mutex> lock(mu_);
+        if (ok) {
+            next.busy = !queue_.empty();
+            state_ = std::move(next);
+        } else {
+            state_.reachable = false;
+            state_.busy = !queue_.empty();
+        }
+    }
+
+    void exec_cmd(const Cmd& c) {
+        if (c.kind == CmdKind::Volume) {
+            std::string body = std::string("{\"volume\":") + std::to_string(c.volume) + "}";
+            local_http_request(port_, "POST", "/internal/audio/volume", body, 2);
+            return;
+        }
+        if (c.kind == CmdKind::Stop) {
+            std::string resp = local_http_request(port_, "POST", "/internal/audio/stop", "{}", 4);
+            MusicState next;
+            if (parse_music_state(resp, next)) {
+                std::lock_guard<std::mutex> lock(mu_);
+                next.busy = !queue_.empty();
+                state_ = std::move(next);
+                set_toast(toast_state_, "MUSIC STOPPED");
+            } else {
+                std::lock_guard<std::mutex> lock(mu_);
+                state_.busy = !queue_.empty();
+                set_toast(toast_state_, "STOP FAILED");
+            }
+            return;
+        }
+        if (c.kind == CmdKind::Play) {
+            std::ostringstream oss;
+            oss << "{\"track\":\"" << json_escape_str(c.track_id)
+                << "\",\"volume\":" << c.volume
+                << ",\"loop\":" << (c.loop ? "true" : "false")
+                << ",\"timer_min\":" << c.timer_min << "}";
+            std::string resp = local_http_request(port_, "POST", "/internal/audio/play", oss.str(), 7);
+            MusicState next;
+            if (parse_music_state(resp, next) && next.playing) {
+                std::string label = next.track_label.empty() ? "MUSIC" : next.track_label;
+                std::lock_guard<std::mutex> lock(mu_);
+                next.busy = !queue_.empty();
+                state_ = std::move(next);
+                set_toast(toast_state_, "PLAYING " + label);
+            } else {
+                std::lock_guard<std::mutex> lock(mu_);
+                state_.busy = !queue_.empty();
+                set_toast(toast_state_, "MUSIC PLAY FAILED");
+            }
+            return;
+        }
+    }
+
+    void loop() {
+        while (!stop_flag_.load()) {
+            Cmd cmd;
+            bool has_cmd = false;
+            bool do_refresh = false;
+            {
+                std::unique_lock<std::mutex> lock(mu_);
+                int wait_ms = fast_poll_.load() ? 1000 : 3000;
+                cv_.wait_for(lock, std::chrono::milliseconds(wait_ms), [&]() {
+                    return stop_flag_.load() || !queue_.empty() || refresh_requested_;
+                });
+                if (stop_flag_.load()) break;
+                if (!queue_.empty()) {
+                    cmd = std::move(queue_.front());
+                    queue_.pop_front();
+                    has_cmd = true;
+                } else {
+                    refresh_requested_ = false;
+                    do_refresh = true;
+                }
+            }
+            if (has_cmd) {
+                exec_cmd(cmd);
+            } else if (do_refresh) {
+                exec_refresh();
+            }
+        }
+    }
+
+    int port_;
+    SharedState& toast_state_;
+    std::atomic<bool> stop_flag_{false};
+    std::atomic<bool> fast_poll_{false};
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    MusicState state_;
+    std::deque<Cmd> queue_;
+    bool refresh_requested_ = true;
+    std::thread worker_;
+};
+
+struct MusicModalRects {
+    SDL_Rect card {};
+    SDL_Rect btn_prev {};
+    SDL_Rect btn_next {};
+    std::vector<SDL_Rect> row_rects;
+    SDL_Rect btn_vol_minus {};
+    SDL_Rect vol_bar {};
+    SDL_Rect btn_vol_plus {};
+    SDL_Rect btn_loop {};
+    SDL_Rect btn_timer {};
+    SDL_Rect btn_action {};
+    SDL_Rect btn_close {};
+    int per_page = 3;
+};
+
+static MusicModalRects compute_music_modal_rects(int out_w, int out_h, int track_count, int page) {
+    MusicModalRects m;
+    m.per_page = (out_h >= 460) ? 3 : 2;
+    const int cw = std::min(out_w - 24, 620);
+    const int header_h = 56;
+    const int row_h = (out_h >= 460) ? 44 : 40;
+    const int row_gap = 6;
+    const int vol_h = 46;
+    const int opt_h = 44;
+    const int footer_h = 52;
+    const int gap = 10;
+    const int ch = std::min(out_h - 18,
+                            header_h + m.per_page * row_h + (m.per_page - 1) * row_gap +
+                            gap + vol_h + gap + opt_h + gap + footer_h + 14);
+    m.card = SDL_Rect{(out_w - cw) / 2, (out_h - ch) / 2, cw, ch};
+
+    m.btn_prev = SDL_Rect{m.card.x + 14, m.card.y + 10, 44, 38};
+    m.btn_next = SDL_Rect{m.card.x + cw - 58, m.card.y + 10, 44, 38};
+
+    int y = m.card.y + header_h;
+    int start = page * m.per_page;
+    int visible = std::max(0, std::min(m.per_page, track_count - start));
+    for (int i = 0; i < visible; ++i) {
+        m.row_rects.push_back(SDL_Rect{m.card.x + 16, y, cw - 32, row_h});
+        y += row_h + row_gap;
+    }
+
+    int ctrl_y = m.card.y + header_h + m.per_page * row_h + (m.per_page - 1) * row_gap + gap;
+    const int inner_x = m.card.x + 16;
+    const int inner_w = cw - 32;
+
+    m.btn_vol_minus = SDL_Rect{inner_x, ctrl_y, 64, vol_h};
+    m.btn_vol_plus  = SDL_Rect{inner_x + inner_w - 64, ctrl_y, 64, vol_h};
+    m.vol_bar       = SDL_Rect{inner_x + 74, ctrl_y, inner_w - 148, vol_h};
+
+    int opt_y = ctrl_y + vol_h + gap;
+    int half_w = (inner_w - 10) / 2;
+    m.btn_loop  = SDL_Rect{inner_x, opt_y, half_w, opt_h};
+    m.btn_timer = SDL_Rect{inner_x + half_w + 10, opt_y, inner_w - half_w - 10, opt_h};
+
+    int foot_y = opt_y + opt_h + gap;
+    int close_w = 148;
+    m.btn_action = SDL_Rect{inner_x, foot_y, inner_w - close_w - 10, footer_h};
+    m.btn_close  = SDL_Rect{inner_x + inner_w - close_w, foot_y, close_w, footer_h};
+    return m;
+}
+
+static std::string fmt_mmss(int sec) {
+    int s = std::max(0, sec);
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%02d:%02d", s / 60, s % 60);
+    return std::string(buf);
+}
+
+static void draw_music_modal(SDL_Renderer* r, int out_w, int out_h,
+                             const IconSet& icons,
+                             const MusicState& ms,
+                             const std::string& selected_id,
+                             bool ui_loop, int ui_timer_min,
+                             int page) {
+    int total = static_cast<int>(ms.tracks.size());
+    MusicModalRects m = compute_music_modal_rects(out_w, out_h, total, page);
+    int total_pages = std::max(1, (total + m.per_page - 1) / m.per_page);
+
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(r, 0, 0, 0, 155);
+    SDL_Rect full{0, 0, out_w, out_h};
+    SDL_RenderFillRect(r, &full);
+
+    draw_panel(r, m.card, SDL_Color{15, 23, 36, 246}, SDL_Color{56, 189, 248, 255});
+
+    SDL_Color white{248, 250, 252, 255};
+    SDL_Color accent{125, 211, 252, 255};
+    SDL_Color green{134, 239, 172, 255};
+    SDL_Color amber{253, 224, 71, 255};
+    SDL_Color red_txt{252, 165, 165, 255};
+    SDL_Color dim{185, 198, 216, 255};
+    SDL_Color btn_bg{38, 46, 58, 235};
+    SDL_Color btn_bd{130, 145, 165, 180};
+
+    SDL_Rect title_r{m.card.x + 68, m.card.y + 8, m.card.w - 136, 20};
+    draw_text_centered(r, title_r, "SPEAKER MUSIC", 2, accent);
+
+    std::string sub = "STOPPED";
+    SDL_Color sub_col = dim;
+    if (!ms.reachable) {
+        sub = "GATEWAY OFFLINE";
+        sub_col = red_txt;
+    } else if (ms.busy) {
+        sub = "CONNECTING...";
+        sub_col = amber;
+    } else if (ms.playing) {
+        sub = "PLAYING: " + (ms.track_label.empty() ? "MUSIC" : ms.track_label);
+        if (ms.remaining_sec > 0) sub += "  " + fmt_mmss(ms.remaining_sec);
+        sub_col = green;
+    }
+    int max_sub = std::max(14, (m.card.w - 140) / 12);
+    if (static_cast<int>(sub.size()) > max_sub) sub = sub.substr(0, static_cast<size_t>(max_sub));
+    SDL_Rect sub_r{m.card.x + 68, m.card.y + 30, m.card.w - 136, 18};
+    draw_text_centered(r, sub_r, sub, 2, sub_col);
+
+    if (total_pages > 1) {
+        if (page > 0) {
+            draw_panel(r, m.btn_prev, btn_bg, btn_bd);
+            draw_icon_centered(r, m.btn_prev, icons.chev_left, 24, white);
+        }
+        if (page + 1 < total_pages) {
+            draw_panel(r, m.btn_next, btn_bg, btn_bd);
+            draw_icon_centered(r, m.btn_next, icons.chev_right, 24, white);
+        }
+    }
+
+    if (total == 0) {
+        SDL_Rect empty_r{m.card.x + 20, m.card.y + 92, m.card.w - 40, 34};
+        draw_text_centered(r, empty_r, ms.reachable ? "NO TRACKS" : "WAITING FOR GATEWAY", 2, dim);
+    } else {
+        int start = page * m.per_page;
+        for (size_t i = 0; i < m.row_rects.size(); ++i) {
+            const MusicTrack& t = ms.tracks[static_cast<size_t>(start) + i];
+            const SDL_Rect& row = m.row_rects[i];
+            bool is_playing_this = ms.playing && ms.track_id == t.id;
+            bool is_sel = (!is_playing_this && selected_id == t.id);
+
+            SDL_Color rbg{28, 38, 54, 240};
+            SDL_Color rbd{100, 116, 139, 170};
+            if (is_playing_this) {
+                rbg = SDL_Color{20, 83, 45, 235};
+                rbd = SDL_Color{74, 222, 128, 255};
+            } else if (is_sel) {
+                rbg = SDL_Color{12, 74, 110, 235};
+                rbd = SDL_Color{56, 189, 248, 255};
+            }
+            draw_panel(r, row, rbg, rbd);
+
+            const char* badge = t.is_preset ? "BUILTIN" : "FILE";
+            int badge_w = measure_text_width(badge, 1) + 18;
+            int max_chars = std::max(8, (row.w - badge_w - 28) / 12);
+            std::string lbl = t.label;
+            if (static_cast<int>(lbl.size()) > max_chars) lbl = lbl.substr(0, static_cast<size_t>(max_chars));
+            draw_text(r, row.x + 14, row.y + (row.h - 14) / 2, lbl, 2, white);
+
+            SDL_Rect br{row.x + row.w - badge_w - 8, row.y + (row.h - 22) / 2, badge_w, 22};
+            draw_panel(r, br, SDL_Color{15, 23, 36, 180}, SDL_Color{148, 163, 184, 120});
+            draw_text_centered(r, br, badge, 1, dim);
+        }
+    }
+
+    // Volume bar row
+    draw_panel(r, m.btn_vol_minus, btn_bg, btn_bd);
+    draw_icon_centered(r, m.btn_vol_minus, icons.minus, 22, white);
+    draw_panel(r, m.btn_vol_plus, btn_bg, btn_bd);
+    draw_icon_centered(r, m.btn_vol_plus, icons.plus, 22, white);
+
+    draw_panel(r, m.vol_bar, SDL_Color{22, 30, 44, 245}, btn_bd);
+    int fill_w = ((m.vol_bar.w - 4) * std::max(0, std::min(100, ms.volume))) / 100;
+    if (fill_w > 0) {
+        SDL_Rect fill{m.vol_bar.x + 2, m.vol_bar.y + 2, fill_w, m.vol_bar.h - 4};
+        SDL_SetRenderDrawColor(r, 2, 132, 199, 220);
+        SDL_RenderFillRect(r, &fill);
+    }
+    draw_text_centered(r, m.vol_bar, "VOL " + std::to_string(ms.volume) + "%", 2, white);
+
+    // Loop & Timer row
+    draw_panel(r, m.btn_loop,
+               ui_loop ? SDL_Color{12, 74, 110, 240} : btn_bg,
+               ui_loop ? SDL_Color{56, 189, 248, 255} : btn_bd);
+    draw_text_centered(r, m.btn_loop, ui_loop ? "LOOP: ON" : "LOOP: OFF", 2, white);
+
+    std::string t_txt = (ui_timer_min > 0) ? ("TIMER: " + std::to_string(ui_timer_min) + "M") : "TIMER: OFF";
+    draw_panel(r, m.btn_timer,
+               (ui_timer_min > 0) ? SDL_Color{12, 74, 110, 240} : btn_bg,
+               (ui_timer_min > 0) ? SDL_Color{56, 189, 248, 255} : btn_bd);
+    draw_text_centered(r, m.btn_timer, t_txt, 2, white);
+
+    // Footer action & close
+    if (ms.playing) {
+        draw_panel(r, m.btn_action, SDL_Color{205, 45, 45, 240}, SDL_Color{255, 140, 140, 255});
+        draw_text_centered(r, m.btn_action, ms.busy ? "STOPPING..." : "STOP", 2, white);
+    } else {
+        draw_panel(r, m.btn_action, SDL_Color{2, 132, 199, 240}, SDL_Color{125, 211, 252, 255});
+        draw_text_centered(r, m.btn_action, ms.busy ? "STARTING..." : "PLAY", 2, white);
+    }
+    draw_panel(r, m.btn_close, SDL_Color{45, 55, 72, 240}, SDL_Color{148, 163, 184, 220});
+    draw_text_centered(r, m.btn_close, "CLOSE", 2, white);
+
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_NONE);
+}
+
 int main(int argc, char** argv) {
     fsc_global_init();
     av_log_set_level(AV_LOG_WARNING);
@@ -2325,6 +2851,15 @@ int main(int argc, char** argv) {
     bool devices_modal_open = false;
     std::vector<ApprovedDevice> approved_devices;
     int devices_page = 0;
+
+    MusicBridge music_bridge(8088, state);
+    music_bridge.start();
+    bool music_modal_open = false;
+    int music_page = 0;
+    std::string music_selected_id = "preset:pink";
+    bool music_ui_loop = true;
+    int music_ui_timer_min = 30;
+    std::string last_music_key;
 
     std::mutex update_mu;
     FscUpdateInfo update_info {};
@@ -2589,6 +3124,90 @@ int main(int argc, char** argv) {
             return true;
         }
 
+        if (music_modal_open) {
+            MusicState ms = music_bridge.snapshot();
+            int total = static_cast<int>(ms.tracks.size());
+            MusicModalRects m = compute_music_modal_rects(out_w, out_h, total, music_page);
+            int total_pages = std::max(1, (total + m.per_page - 1) / m.per_page);
+            if (point_in_rect(px, py, m.btn_close) || !point_in_rect(px, py, m.card)) {
+                music_modal_open = false;
+                music_bridge.set_fast_poll(false);
+                hud_last_touch_ms = now_ms;
+                return true;
+            }
+            if (music_page > 0 && point_in_rect(px, py, m.btn_prev)) {
+                --music_page;
+                hud_last_touch_ms = now_ms;
+                return true;
+            }
+            if (music_page + 1 < total_pages && point_in_rect(px, py, m.btn_next)) {
+                ++music_page;
+                hud_last_touch_ms = now_ms;
+                return true;
+            }
+            int start = music_page * m.per_page;
+            for (size_t i = 0; i < m.row_rects.size(); ++i) {
+                if (point_in_rect(px, py, m.row_rects[i])) {
+                    size_t idx = static_cast<size_t>(start) + i;
+                    if (idx < ms.tracks.size()) {
+                        music_selected_id = ms.tracks[idx].id;
+                        if (ms.playing && ms.track_id != music_selected_id && !ms.busy) {
+                            music_bridge.play(music_selected_id, ms.volume, music_ui_loop, music_ui_timer_min);
+                        }
+                    }
+                    hud_last_touch_ms = now_ms;
+                    return true;
+                }
+            }
+            if (point_in_rect(px, py, m.btn_vol_minus)) {
+                music_bridge.set_volume(ms.volume - 10);
+                hud_last_touch_ms = now_ms;
+                return true;
+            }
+            if (point_in_rect(px, py, m.btn_vol_plus)) {
+                music_bridge.set_volume(ms.volume + 10);
+                hud_last_touch_ms = now_ms;
+                return true;
+            }
+            if (point_in_rect(px, py, m.vol_bar)) {
+                int rel = std::max(0, std::min(m.vol_bar.w, px - m.vol_bar.x));
+                int pct = (m.vol_bar.w > 0) ? ((rel * 100 + m.vol_bar.w / 2) / m.vol_bar.w) : ms.volume;
+                music_bridge.set_volume(pct);
+                hud_last_touch_ms = now_ms;
+                return true;
+            }
+            if (point_in_rect(px, py, m.btn_loop)) {
+                music_ui_loop = !music_ui_loop;
+                hud_last_touch_ms = now_ms;
+                return true;
+            }
+            if (point_in_rect(px, py, m.btn_timer)) {
+                if (music_ui_timer_min == 0) music_ui_timer_min = 15;
+                else if (music_ui_timer_min == 15) music_ui_timer_min = 30;
+                else if (music_ui_timer_min == 30) music_ui_timer_min = 60;
+                else music_ui_timer_min = 0;
+                hud_last_touch_ms = now_ms;
+                return true;
+            }
+            if (point_in_rect(px, py, m.btn_action)) {
+                if (ms.playing) {
+                    music_bridge.stop_playback();
+                } else if (!ms.busy && ms.reachable) {
+                    std::string target = music_selected_id;
+                    if (target.empty() && !ms.tracks.empty()) target = ms.tracks[0].id;
+                    if (!target.empty()) {
+                        music_selected_id = target;
+                        music_bridge.play(target, ms.volume, music_ui_loop, music_ui_timer_min);
+                    }
+                } else if (!ms.reachable) {
+                    set_toast(state, "GATEWAY OFFLINE");
+                }
+                hud_last_touch_ms = now_ms;
+                return true;
+            }
+            return true;
+        }
+
         HudLayout layout = compute_hud_layout(out_w, out_h, has_ptz);
 
         if (!hud_visible) {
@@ -2646,11 +3265,33 @@ int main(int argc, char** argv) {
             vol_panel_open = false;
             dragging_vol = false;
             ptz_panel_open = false;
+            music_modal_open = false;
+            music_bridge.set_fast_poll(false);
             if (web_setup.is_running()) web_setup.stop();
             devices_modal_open = !devices_modal_open;
             if (devices_modal_open) {
                 approved_devices = fetch_approved_devices(8088);
                 devices_page = 0;
+            }
+            hud_visible = true;
+            hud_last_touch_ms = now_ms;
+            return true;
+        }
+        if (point_in_rect(px, py, layout.btn_music)) {
+            flash(HudButtonId::Music);
+            vol_panel_open = false;
+            dragging_vol = false;
+            ptz_panel_open = false;
+            devices_modal_open = false;
+            if (web_setup.is_running()) web_setup.stop();
+            music_modal_open = !music_modal_open;
+            music_bridge.set_fast_poll(music_modal_open);
+            if (music_modal_open) {
+                MusicState cur_ms = music_bridge.snapshot();
+                if (cur_ms.playing && !cur_ms.track_id.empty()) {
+                    music_selected_id = cur_ms.track_id;
+                    music_ui_loop = cur_ms.loop;
+                }
             }
             hud_visible = true;
             hud_last_touch_ms = now_ms;
@@ -2903,6 +3544,32 @@ int main(int argc, char** argv) {
             last_pair_key = cur_pair_key;
             need_redraw = true;
         }
+        MusicState music_state = music_bridge.snapshot();
+        std::string cur_music_key = std::string(music_state.reachable ? "1" : "0") + ":" +
+            (music_state.playing ? "1" : "0") + ":" +
+            (music_state.busy ? "1" : "0") + ":" +
+            music_state.track_id + ":" +
+            std::to_string(music_state.volume) + ":" +
+            std::to_string(music_state.remaining_sec) + ":" +
+            std::to_string(music_state.tracks.size());
+        if (cur_music_key != last_music_key) {
+            last_music_key = cur_music_key;
+            if (music_state.playing && !music_state.track_id.empty()) {
+                music_selected_id = music_state.track_id;
+            } else if (!music_state.tracks.empty()) {
+                bool found = false;
+                for (const auto& t : music_state.tracks) {
+                    if (t.id == music_selected_id) { found = true; break; }
+                }
+                if (!found) music_selected_id = music_state.tracks[0].id;
+            }
+            int cur_ow = 0, cur_oh = 0;
+            SDL_GetRendererOutputSize(renderer, &cur_ow, &cur_oh);
+            int per_page_est = (cur_oh >= 460) ? 3 : 2;
+            int max_pages = std::max(1, (static_cast<int>(music_state.tracks.size()) + per_page_est - 1) / per_page_est);
+            if (music_page >= max_pages) music_page = max_pages - 1;
+            need_redraw = true;
+        }
         if (update_notify_toast.exchange(false)) {
             hud_visible = true;
             hud_last_touch_ms = now_ms;
@@ -2958,7 +3625,7 @@ int main(int argc, char** argv) {
 
         const bool setup_active = web_setup.is_running();
         const bool is_live = state.connected.load() && state.video_frames.load() > 0;
-        if (!opts.show_hud && !setup_active && !devices_modal_open && is_live && hud_visible && (now_ms - hud_last_touch_ms) >= kHudAutoHideMs) {
+        if (!opts.show_hud && !setup_active && !devices_modal_open && !music_modal_open && is_live && hud_visible && (now_ms - hud_last_touch_ms) >= kHudAutoHideMs) {
             hud_visible = false;
             vol_panel_open = false;
             dragging_vol = false;
@@ -3115,6 +3782,7 @@ int main(int argc, char** argv) {
                                  vol_panel_open, ptz_panel_open, is_fullscreen,
                                  update_available.load(),
                                  devices_modal_open,
+                                 music_modal_open, music_state.playing,
                                  setup_active, setup_active ? web_setup.url_upper() : "",
                                  qr_ptr,
                                  pressed_btn, flash_active, active_toast);
@@ -3132,11 +3800,15 @@ int main(int argc, char** argv) {
                 draw_pair_approval_overlay(renderer, out_w, out_h, active_pair);
             } else if (devices_modal_open) {
                 draw_devices_modal(renderer, out_w, out_h, approved_devices, devices_page);
+            } else if (music_modal_open) {
+                draw_music_modal(renderer, out_w, out_h, icons, music_state,
+                                 music_selected_id, music_ui_loop, music_ui_timer_min, music_page);
             }
             SDL_RenderPresent(renderer);
         }
     }
 
+    music_bridge.stop();
     pair_poller.stop();
     update_stop.store(true);
     if (update_check_thread.joinable()) update_check_thread.join();
