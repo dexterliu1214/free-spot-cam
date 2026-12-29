@@ -1198,6 +1198,65 @@ async def pipe_stream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter
             pass
 
 
+class PayloadTooLargeError(Exception):
+    pass
+
+
+async def read_http_body(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    headers: Dict[str, str],
+    max_bytes: int,
+    chunk_timeout: float,
+) -> bytes:
+    if headers.get("expect", "").lower() == "100-continue":
+        writer.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+        await writer.drain()
+
+    te = headers.get("transfer-encoding", "").lower()
+    if "chunked" in te:
+        buf = bytearray()
+        while True:
+            line = await asyncio.wait_for(reader.readline(), timeout=chunk_timeout)
+            if not line:
+                break
+            size_tok = line.split(b";", 1)[0].strip()
+            if not size_tok:
+                continue
+            chunk_size = int(size_tok, 16)
+            if chunk_size == 0:
+                while True:
+                    trl = await asyncio.wait_for(reader.readline(), timeout=chunk_timeout)
+                    if not trl or trl in (b"\r\n", b"\n"):
+                        break
+                break
+            if len(buf) + chunk_size > max_bytes:
+                raise PayloadTooLargeError()
+            chunk = await asyncio.wait_for(reader.readexactly(chunk_size), timeout=chunk_timeout)
+            buf.extend(chunk)
+            await asyncio.wait_for(reader.readexactly(2), timeout=chunk_timeout)
+        return bytes(buf)
+
+    cl_str = headers.get("content-length", "0")
+    try:
+        content_len = max(0, int(cl_str))
+    except ValueError:
+        content_len = 0
+    if content_len == 0:
+        return b""
+    if content_len > max_bytes:
+        raise PayloadTooLargeError()
+    buf = bytearray()
+    remaining = content_len
+    while remaining > 0:
+        chunk = await asyncio.wait_for(reader.read(min(65536, remaining)), timeout=chunk_timeout)
+        if not chunk:
+            raise EOFError(f"Incomplete body: got {len(buf)}/{content_len}")
+        buf.extend(chunk)
+        remaining -= len(chunk)
+    return bytes(buf)
+
+
 class WebGateway:
     def __init__(
         self,
@@ -1298,12 +1357,6 @@ class WebGateway:
         authed_device_id = self.devices.verify_cookie(device_cookie, client_ip)
         authed = bool(authed_device_id)
 
-        cl_str = headers.get("content-length", "0")
-        try:
-            content_len = max(0, int(cl_str))
-        except ValueError:
-            content_len = 0
-
         is_audio_upload = (method == "POST" and path == "/api/audio/upload")
         if is_audio_upload and not authed:
             await send_json(writer, {"ok": False, "error": "Unauthorized"}, 401, "Unauthorized")
@@ -1311,7 +1364,16 @@ class WebGateway:
             return
 
         max_body = MAX_AUDIO_UPLOAD_BYTES if is_audio_upload else 1_048_576
-        if content_len > max_body:
+        chunk_timeout = 30.0 if is_audio_upload else 15.0
+        try:
+            body = await read_http_body(reader, writer, headers, max_body, chunk_timeout)
+        except PayloadTooLargeError:
+            if is_audio_upload:
+                print(
+                    f"[talkback] Upload rejected (too large): cl={headers.get('content-length', '')} "
+                    f"te={headers.get('transfer-encoding', '')}",
+                    flush=True,
+                )
             await send_json(
                 writer,
                 {"ok": False, "error": "檔案超過 25 MB 上限" if is_audio_upload else "Payload too large"},
@@ -1320,17 +1382,15 @@ class WebGateway:
             )
             writer.close()
             return
-
-        body = b""
-        if content_len > 0:
-            try:
-                body = await asyncio.wait_for(
-                    reader.readexactly(content_len),
-                    timeout=60.0 if is_audio_upload else 15.0,
+        except Exception as exc:
+            if is_audio_upload:
+                print(
+                    f"[talkback] Upload body read failed: {exc} "
+                    f"cl={headers.get('content-length', '')} te={headers.get('transfer-encoding', '')}",
+                    flush=True,
                 )
-            except Exception:
-                writer.close()
-                return
+            writer.close()
+            return
 
         try:
             # --- Localhost-only internal routes for Pi touchscreen approval dialog ---
@@ -1543,6 +1603,13 @@ class WebGateway:
                 qs = urllib.parse.parse_qs(parsed.query)
                 raw_name = (qs.get("name") or [""])[0]
                 ok, res = await asyncio.to_thread(self.audio.save_upload, raw_name, body)
+                if not ok:
+                    print(
+                        f"[talkback] Upload failed name={raw_name!r} bytes={len(body)} "
+                        f"te={headers.get('transfer-encoding', '')!r} cl={headers.get('content-length', '')!r} "
+                        f"err={res.get('error', '')}",
+                        flush=True,
+                    )
                 await send_json(writer, res, 200 if ok else 400, "OK" if ok else "Bad Request")
                 return
 
