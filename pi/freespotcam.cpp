@@ -2733,7 +2733,7 @@ int main(int argc, char** argv) {
     }
     if (opts.check_update) {
         FscUpdateInfo info {};
-        fsc_update_check(nullptr, nullptr, "FreeSpotCam-aarch64.AppImage", &info);
+        fsc_update_check(nullptr, nullptr, "freespotcam_arm64.deb", &info);
         std::printf(
             "{\"available\":%s,\"current_version\":\"%s\",\"latest_version\":\"%s\","
             "\"asset_name\":\"%s\",\"download_url\":\"%s\",\"html_url\":\"%s\",\"error\":\"%s\"}\n",
@@ -2877,7 +2877,7 @@ int main(int argc, char** argv) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
         FscUpdateInfo info {};
-        fsc_update_check(nullptr, nullptr, "FreeSpotCam-aarch64.AppImage", &info);
+        fsc_update_check(nullptr, nullptr, "freespotcam_arm64.deb", &info);
         if (update_stop.load() || !info.available) return;
         {
             std::lock_guard<std::mutex> lock(update_mu);
@@ -2896,31 +2896,16 @@ int main(int argc, char** argv) {
             std::lock_guard<std::mutex> lock(update_mu);
             info = update_info;
         }
-        const char* appimage_env = std::getenv("APPIMAGE");
-        std::string target_path = (appimage_env && appimage_env[0] != '\0') ? appimage_env : "";
-        if (target_path.empty()) {
-            char buf[1024] {};
-            ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
-            if (n > 0) {
-                buf[n] = '\0';
-                target_path = buf;
-            }
-        }
-        if (target_path.empty()) {
-            update_in_progress.store(false);
-            set_toast(state, "UPDATE PATH ERR");
-            return;
-        }
         set_toast(state, std::string("UPDATING V") + info.latest_version + "...");
-        update_download_thread = std::thread([&, info, target_path]() {
-            std::string tmp_new = target_path + ".new";
+        update_download_thread = std::thread([&, info]() {
+            const std::string deb_path = "/tmp/freespotcam_update.deb";
             struct ProgCtx {
                 SharedState* st;
                 int last_pct;
             } pctx {&state, -1};
             char err[256] {};
             int ok = fsc_update_download(
-                info.download_url, tmp_new.c_str(),
+                info.download_url, deb_path.c_str(),
                 [](void* ud, uint64_t done, uint64_t total) {
                     auto* p = static_cast<ProgCtx*>(ud);
                     if (total == 0) return;
@@ -2934,34 +2919,40 @@ int main(int argc, char** argv) {
 
             bool magic_ok = false;
             if (ok) {
-                int fd = ::open(tmp_new.c_str(), O_RDONLY);
+                int fd = ::open(deb_path.c_str(), O_RDONLY);
                 if (fd >= 0) {
-                    uint8_t m[4] {};
-                    if (::read(fd, m, 4) == 4 && m[0] == 0x7F && m[1] == 'E' && m[2] == 'L' && m[3] == 'F') {
+                    char m[8] {};
+                    if (::read(fd, m, 8) == 8 && std::memcmp(m, "!<arch>\n", 8) == 0) {
                         magic_ok = true;
                     }
                     ::close(fd);
                 }
             }
             if (!ok || !magic_ok) {
-                ::unlink(tmp_new.c_str());
+                ::unlink(deb_path.c_str());
                 update_in_progress.store(false);
                 set_toast(state, "UPDATE FAILED");
                 return;
             }
-            ::chmod(tmp_new.c_str(), 0755);
-            if (::rename(tmp_new.c_str(), target_path.c_str()) != 0) {
-                ::unlink(tmp_new.c_str());
+            set_toast(state, "INSTALLING DEB...");
+            int rc = std::system("sudo -n dpkg -i /tmp/freespotcam_update.deb >/tmp/freespotcam_update.log 2>&1");
+            if (rc != 0) {
+                rc = std::system("pkexec dpkg -i /tmp/freespotcam_update.deb >/tmp/freespotcam_update.log 2>&1");
+            }
+            if (rc != 0) {
                 update_in_progress.store(false);
-                set_toast(state, "UPDATE WRITE ERR");
+                set_toast(state, "SAVED /TMP/FREESPOTCAM_UPDATE.DEB");
                 return;
             }
+            ::unlink(deb_path.c_str());
             pid_t my_pid = ::getpid();
             pid_t child = ::fork();
             if (child == 0) {
                 ::setsid();
                 std::string cmd = "while kill -0 " + std::to_string(my_pid) +
-                                  " 2>/dev/null; do sleep 0.2; done; exec \"" + target_path + "\" >/dev/null 2>&1";
+                                  " 2>/dev/null; do sleep 0.2; done; "
+                                  "if [ -x /usr/bin/freespotcam-launch ]; then exec /usr/bin/freespotcam-launch >/dev/null 2>&1; "
+                                  "else exec /usr/bin/freespotcam --mode 0 --fullscreen >/dev/null 2>&1; fi";
                 ::execl("/bin/sh", "sh", "-c", cmd.c_str(), static_cast<char*>(nullptr));
                 ::_exit(1);
             }

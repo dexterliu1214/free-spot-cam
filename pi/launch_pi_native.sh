@@ -2,7 +2,11 @@
 set -euo pipefail
 
 APP_DIR="/home/pi/free-spot-cam"
-BIN="${APP_DIR}/freespotcam"
+if [[ -x "/usr/bin/freespotcam" ]]; then
+  BIN="/usr/bin/freespotcam"
+else
+  BIN="${APP_DIR}/freespotcam"
+fi
 CONFIG="${APP_DIR}/config.json"
 
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/1000}"

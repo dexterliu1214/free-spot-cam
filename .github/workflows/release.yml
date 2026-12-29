@@ -87,20 +87,20 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
-            ca-certificates curl git g++ make pkg-config binutils file squashfs-tools \
+            ca-certificates curl git g++ make pkg-config binutils file dpkg-dev \
             libsdl2-dev libavcodec-dev libavutil-dev libswscale-dev libcurl4-openssl-dev
       - uses: actions/checkout@v4
-      - name: Build slim FreeSpotCam-aarch64.AppImage
+      - name: Build freespotcam_arm64.deb
         env:
           FSC_APP_VERSION: ${{ needs.meta.outputs.version }}
         run: |
-          chmod +x pi/build_appimage.sh
-          ./pi/build_appimage.sh
-          ls -lh FreeSpotCam-aarch64.AppImage
+          chmod +x pi/build_deb.sh
+          ./pi/build_deb.sh
+          ls -lh freespotcam_arm64.deb
       - uses: actions/upload-artifact@v4
         with:
-          name: pi-aarch64
-          path: FreeSpotCam-aarch64.AppImage
+          name: pi-arm64-deb
+          path: freespotcam_arm64.deb
 
   publish-release:
     needs: [meta, build-macos, build-windows, build-pi]
@@ -116,7 +116,7 @@ jobs:
       - name: Generate SHA256SUMS.txt
         run: |
           cd dist
-          sha256sum FreeSpotCam-macos-arm64.zip FreeSpotCam.exe FreeSpotCam-aarch64.AppImage > SHA256SUMS.txt
+          sha256sum FreeSpotCam-macos-arm64.zip FreeSpotCam.exe freespotcam_arm64.deb > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -127,5 +127,5 @@ jobs:
           files: |
             dist/FreeSpotCam-macos-arm64.zip
             dist/FreeSpotCam.exe
-            dist/FreeSpotCam-aarch64.AppImage
+            dist/freespotcam_arm64.deb
             dist/SHA256SUMS.txt

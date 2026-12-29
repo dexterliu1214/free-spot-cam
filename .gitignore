@@ -13,6 +13,7 @@ pi/freespotcam
 FreeSpotCam.app/
 FreeSpotCam.exe
 FreeSpotCam-aarch64.AppImage
+*.deb
 FreeSpotCam-macos-arm64.zip
 *.o
 *.res
