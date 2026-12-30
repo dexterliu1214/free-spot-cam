@@ -9,7 +9,8 @@
   html,body{margin:0;height:100%;background:#000;color:#f1f5f9;overflow:hidden;
             font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
   #stage{position:relative;width:100%;height:100%;display:flex;align-items:center;justify-content:center;background:#000}
-  video{width:100%;height:100%;object-fit:contain;background:#000}
+  video{width:100%;height:100%;object-fit:contain;background:#000;touch-action:none;
+        transform-origin:center center;will-change:transform;user-select:none;-webkit-user-select:none}
   .pill{background:rgba(15,23,42,.72);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
         border:1px solid rgba(255,255,255,.16);border-radius:999px;box-shadow:0 8px 24px rgba(0,0,0,.45)}
   #topLeft{position:absolute;top:max(12px,env(safe-area-inset-top));left:max(12px,env(safe-area-inset-left));
@@ -24,6 +25,17 @@
   button.ico,select.sel{border:0;background:transparent;color:#f8fafc;height:36px;padding:0 10px;border-radius:999px;
                         font-size:13px;font-weight:600;cursor:pointer;display:flex;align-items:center;gap:5px}
   button.ico:hover,button.ico.active{background:rgba(255,255,255,.16)}
+  .zoom-grp{display:flex;align-items:center;gap:2px;background:rgba(255,255,255,.07);border-radius:999px;padding:0 3px}
+  button.zbtn{border:0;background:transparent;color:#f8fafc;height:30px;min-width:28px;padding:0 6px;border-radius:999px;
+              font-size:13px;font-weight:700;cursor:pointer;display:flex;align-items:center;justify-content:center}
+  button.zbtn:hover:not(:disabled){background:rgba(255,255,255,.16)}
+  button.zbtn.active{background:rgba(56,189,248,.32);color:#e0f2fe}
+  button.zbtn:disabled{opacity:.38;cursor:default}
+  @media (max-width:440px){
+    #bottomBar{gap:3px;padding:5px 7px}
+    button.ico{padding:0 7px;font-size:12px}
+    button.zbtn{min-width:25px;padding:0 5px;font-size:12px}
+  }
   select.sel{background:rgba(255,255,255,.08);padding:0 8px;outline:none}
   select.sel option{background:#0f172a;color:#f8fafc}
   #volWrap{position:relative}
@@ -133,6 +145,11 @@
     </div>
     <button id="ptzToggle" class="ico" style="display:none" title="雲台控制">PTZ</button>
     <button id="musicToggle" class="ico" title="音樂／搖籃曲" aria-label="音樂與搖籃曲">🎵<span class="mdot"></span></button>
+    <div class="zoom-grp" aria-label="畫面縮放">
+      <button id="zoomOutBtn" class="zbtn" title="縮小" disabled>−</button>
+      <button id="zoomResetBtn" class="zbtn" title="重設縮放">1x</button>
+      <button id="zoomInBtn" class="zbtn" title="放大">＋</button>
+    </div>
     <button id="pipBtn" class="ico" style="display:none" title="子母畫面 (PiP)" aria-label="子母畫面">
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
         <rect x="2" y="4" width="20" height="16" rx="2"/>
@@ -996,6 +1013,167 @@ setInterval(() => {
     loadAudioStatus();
   }
 }, 5000);
+
+// Digital Zoom & Pan (1.0x - 4.0x, buttons / pinch / drag / wheel / double-tap)
+const stageEl = document.getElementById('stage');
+const zoomOutBtn = document.getElementById('zoomOutBtn');
+const zoomResetBtn = document.getElementById('zoomResetBtn');
+const zoomInBtn = document.getElementById('zoomInBtn');
+
+let zoomScale = 1.0;
+let panX = 0;
+let panY = 0;
+const ZOOM_MIN = 1.0;
+const ZOOM_MAX = 4.0;
+const activePointers = new Map();
+let lastPinchDist = 0;
+let lastTapTime = 0;
+let lastTapX = 0;
+let lastTapY = 0;
+
+function getVideoDisplaySize() {
+  const sw = stageEl.clientWidth || 1;
+  const sh = stageEl.clientHeight || 1;
+  const vw = video.videoWidth || 16;
+  const vh = video.videoHeight || 9;
+  const stageAr = sw / sh;
+  const vidAr = vw / vh;
+  if (vidAr > stageAr) {
+    return {sw, sh, dispW: sw, dispH: sw / vidAr};
+  }
+  return {sw, sh, dispW: sh * vidAr, dispH: sh};
+}
+
+function clampPan() {
+  if (zoomScale <= 1.001) {
+    zoomScale = 1.0;
+    panX = 0;
+    panY = 0;
+    return;
+  }
+  const {sw, sh, dispW, dispH} = getVideoDisplaySize();
+  const maxX = Math.max(0, (dispW * zoomScale - sw) / 2);
+  const maxY = Math.max(0, (dispH * zoomScale - sh) / 2);
+  panX = Math.max(-maxX, Math.min(maxX, panX));
+  panY = Math.max(-maxY, Math.min(maxY, panY));
+}
+
+function applyZoom() {
+  zoomScale = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, zoomScale));
+  clampPan();
+  if (zoomScale <= 1.001) {
+    video.style.transform = '';
+    video.style.cursor = '';
+  } else {
+    video.style.transform = `translate3d(${panX.toFixed(1)}px, ${panY.toFixed(1)}px, 0) scale(${zoomScale.toFixed(3)})`;
+    video.style.cursor = 'grab';
+  }
+  const label = (Math.abs(zoomScale - Math.round(zoomScale)) < 0.05)
+    ? `${Math.round(zoomScale)}x`
+    : `${zoomScale.toFixed(1)}x`;
+  zoomResetBtn.textContent = label;
+  zoomResetBtn.classList.toggle('active', zoomScale > 1.01);
+  zoomOutBtn.disabled = (zoomScale <= ZOOM_MIN + 0.01);
+  zoomInBtn.disabled = (zoomScale >= ZOOM_MAX - 0.01);
+}
+
+function zoomAtPoint(newScale, clientX, clientY) {
+  const prevScale = zoomScale;
+  const clamped = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, newScale));
+  if (Math.abs(clamped - prevScale) < 0.001) return;
+  const rect = stageEl.getBoundingClientRect();
+  const ox = clientX - (rect.left + rect.width / 2);
+  const oy = clientY - (rect.top + rect.height / 2);
+  const ratio = clamped / prevScale;
+  panX = ox - (ox - panX) * ratio;
+  panY = oy - (oy - panY) * ratio;
+  zoomScale = clamped;
+  applyZoom();
+}
+
+function resetZoom() {
+  zoomScale = 1.0;
+  panX = 0;
+  panY = 0;
+  applyZoom();
+}
+
+zoomInBtn.addEventListener('click', () => {
+  zoomScale = Math.min(ZOOM_MAX, Math.round((zoomScale + 0.5) * 10) / 10);
+  applyZoom();
+});
+zoomOutBtn.addEventListener('click', () => {
+  zoomScale = Math.max(ZOOM_MIN, Math.round((zoomScale - 0.5) * 10) / 10);
+  applyZoom();
+});
+zoomResetBtn.addEventListener('click', resetZoom);
+
+stageEl.addEventListener('wheel', (ev) => {
+  if (musicPanel.classList.contains('open') && musicPanel.contains(ev.target)) return;
+  ev.preventDefault();
+  const delta = ev.deltaY < 0 ? 0.25 : -0.25;
+  zoomAtPoint(zoomScale + delta, ev.clientX, ev.clientY);
+}, {passive: false});
+
+video.addEventListener('pointerdown', (ev) => {
+  if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+  activePointers.set(ev.pointerId, {x: ev.clientX, y: ev.clientY});
+  try { video.setPointerCapture(ev.pointerId); } catch (_) {}
+
+  if (activePointers.size === 2) {
+    const pts = Array.from(activePointers.values());
+    lastPinchDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+    return;
+  }
+  if (activePointers.size === 1) {
+    const now = Date.now();
+    if (now - lastTapTime < 280 && Math.hypot(ev.clientX - lastTapX, ev.clientY - lastTapY) < 28) {
+      if (zoomScale > 1.05) resetZoom();
+      else zoomAtPoint(2.5, ev.clientX, ev.clientY);
+      lastTapTime = 0;
+    } else {
+      lastTapTime = now;
+      lastTapX = ev.clientX;
+      lastTapY = ev.clientY;
+    }
+    if (zoomScale > 1.01) video.style.cursor = 'grabbing';
+  }
+});
+
+video.addEventListener('pointermove', (ev) => {
+  const prev = activePointers.get(ev.pointerId);
+  if (!prev) return;
+  const dx = ev.clientX - prev.x;
+  const dy = ev.clientY - prev.y;
+  activePointers.set(ev.pointerId, {x: ev.clientX, y: ev.clientY});
+
+  if (activePointers.size === 2) {
+    const pts = Array.from(activePointers.values());
+    const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+    const midX = (pts[0].x + pts[1].x) / 2;
+    const midY = (pts[0].y + pts[1].y) / 2;
+    if (lastPinchDist > 8 && dist > 8) {
+      zoomAtPoint(zoomScale * (dist / lastPinchDist), midX, midY);
+    }
+    lastPinchDist = dist;
+  } else if (activePointers.size === 1 && zoomScale > 1.01) {
+    panX += dx;
+    panY += dy;
+    applyZoom();
+  }
+});
+
+function endPointer(ev) {
+  activePointers.delete(ev.pointerId);
+  if (activePointers.size < 2) lastPinchDist = 0;
+  if (activePointers.size === 0 && zoomScale > 1.01) video.style.cursor = 'grab';
+}
+video.addEventListener('pointerup', endPointer);
+video.addEventListener('pointercancel', endPointer);
+window.addEventListener('resize', applyZoom);
+video.addEventListener('loadedmetadata', applyZoom);
+video.addEventListener('enterpictureinpicture', resetZoom);
+applyZoom();
 
 updateVolUI();
 loadInfo();

@@ -1248,6 +1248,7 @@ struct IconSet {
     SDL_Texture* update = nullptr;
     SDL_Texture* devices = nullptr;
     SDL_Texture* music = nullptr;
+    SDL_Texture* zoom = nullptr;
 
     template <typename Fn>
     static SDL_Texture* bake(SDL_Renderer* r, int sz, Fn sdf) {
@@ -1406,6 +1407,12 @@ struct IconSet {
             float bm = sd_segment(x, y, -0.19f, -0.44f,  0.49f, -0.58f) - 0.105f;
             return std::min({n1, n2, s1, s2, bm});
         });
+        zoom = bake(r, kSz, [](float x, float y) {
+            // Clean magnifying-glass icon
+            float ring = std::fabs(sd_circle(x, y, -0.14f, -0.14f, 0.44f)) - 0.085f;
+            float handle = sd_segment(x, y, 0.19f, 0.19f, 0.58f, 0.58f) - 0.095f;
+            return std::min(ring, handle);
+        });
     }
 
     void destroy() {
@@ -1413,7 +1420,7 @@ struct IconSet {
         kill(speaker_mute); kill(speaker_low); kill(speaker_mid); kill(speaker_high);
         kill(ptz); kill(full_enter); kill(full_exit); kill(account); kill(close_x);
         kill(home); kill(chev_up); kill(chev_down); kill(chev_left); kill(chev_right);
-        kill(plus); kill(minus); kill(update); kill(devices); kill(music);
+        kill(plus); kill(minus); kill(update); kill(devices); kill(music); kill(zoom);
     }
 };
 
@@ -1447,12 +1454,17 @@ enum class HudButtonId {
     Update = 19,
     Devices = 20,
     Music = 21,
+    ZoomToggle = 22,
+    ZoomIn = 23,
+    ZoomOut = 24,
+    ZoomReset = 25,
 };
 
 struct HudLayout {
     SDL_Rect top_bar {};
     SDL_Rect bottom_dock {};
     SDL_Rect btn_ptz_toggle {};
+    SDL_Rect btn_zoom {};
     SDL_Rect btn_music {};
     SDL_Rect btn_update {};
     SDL_Rect btn_devices {};
@@ -1460,6 +1472,11 @@ struct HudLayout {
     SDL_Rect btn_exit {};
     SDL_Rect btn_mute {};
     SDL_Rect btn_full {};
+
+    SDL_Rect zoom_panel {};
+    SDL_Rect btn_zoom_in {};
+    SDL_Rect btn_zoom_reset {};
+    SDL_Rect btn_zoom_out {};
 
     SDL_Rect vol_panel {};
     SDL_Rect btn_vol_up {};
@@ -1495,9 +1512,9 @@ HudLayout compute_hud_layout(int out_w, int out_h, bool has_ptz) {
 
     const int dock_h = (out_h >= 400) ? 68 : 58;
     const int pad = 10;
-    const int gap = 12;
-    const int count = has_ptz ? 4 : 3;
-    const int bw = (out_w >= 700) ? 74 : 58;
+    const int gap = (out_w >= 700) ? 10 : 8;
+    const int count = has_ptz ? 5 : 4;
+    const int bw = (out_w >= 700) ? 68 : 54;
     const int bh = dock_h - 16;
     const int dock_w = pad * 2 + bw * count + gap * (count - 1);
     const int dock_x = (out_w - dock_w) / 2;
@@ -1512,8 +1529,27 @@ HudLayout compute_hud_layout(int out_w, int out_h, bool has_ptz) {
     } else {
         l.btn_ptz_toggle = SDL_Rect {};
     }
+    l.btn_zoom = SDL_Rect {bx + (bw + gap) * col++, by, bw, bh};
     l.btn_music = SDL_Rect {bx + (bw + gap) * col++, by, bw, bh};
     l.btn_full = SDL_Rect {bx + (bw + gap) * col++, by, bw, bh};
+
+    {
+        const int z_pad = 8;
+        const int z_gap = 6;
+        const int z_w = (out_w >= 700) ? 84 : 72;
+        const int z_bw = z_w - z_pad * 2;
+        const int z_bh = 46;
+        const int z_reset_h = 40;
+        const int z_h = z_pad * 2 + z_bh * 2 + z_reset_h + z_gap * 2;
+        int z_x = l.btn_zoom.x + (l.btn_zoom.w - z_w) / 2;
+        z_x = std::max(margin, std::min(out_w - margin - z_w, z_x));
+        int z_y = std::max(l.top_bar.y + l.top_bar.h + 6, l.bottom_dock.y - 8 - z_h);
+
+        l.zoom_panel = SDL_Rect {z_x, z_y, z_w, z_h};
+        l.btn_zoom_in = SDL_Rect {z_x + z_pad, z_y + z_pad, z_bw, z_bh};
+        l.btn_zoom_reset = SDL_Rect {z_x + z_pad, z_y + z_pad + z_bh + z_gap, z_bw, z_reset_h};
+        l.btn_zoom_out = SDL_Rect {z_x + z_pad, z_y + z_pad + z_bh + z_gap + z_reset_h + z_gap, z_bw, z_bh};
+    }
 
     {
         const int v_pad = 8;
@@ -1571,6 +1607,7 @@ void draw_hud_overlay(SDL_Renderer* r, const HudLayout& l, const IconSet& icons,
                       bool is_live, const std::string& top_status,
                       bool muted, int volume_pct, bool vol_panel_open,
                       bool ptz_panel_open,
+                      bool zoom_panel_open, double zoom_scale,
                       bool is_fullscreen,
                       bool update_available,
                       bool devices_open,
@@ -1681,6 +1718,8 @@ void draw_hud_overlay(SDL_Renderer* r, const HudLayout& l, const IconSet& icons,
     if (l.has_ptz) {
         draw_icon_btn(l.btn_ptz_toggle, icons.ptz, 32, ptz_panel_open, active_bg, active_bd, HudButtonId::PtzToggle);
     }
+    const bool zoom_active = zoom_panel_open || zoom_scale > 1.01;
+    draw_icon_btn(l.btn_zoom, icons.zoom, 28, zoom_active, active_bg, active_bd, HudButtonId::ZoomToggle);
     const SDL_Color music_on_bg {22, 163, 74, 238};
     const SDL_Color music_on_bd {134, 239, 172, 255};
     draw_icon_btn(l.btn_music, icons.music, 30, music_playing || music_modal_open,
@@ -1807,12 +1846,40 @@ void draw_hud_overlay(SDL_Renderer* r, const HudLayout& l, const IconSet& icons,
         }
     }
 
+    if (zoom_panel_open) {
+        draw_panel(r, l.zoom_panel, SDL_Color{12, 16, 22, 232}, active_bd);
+        const bool can_in = zoom_scale < 3.99;
+        const bool can_out = zoom_scale > 1.01;
+        draw_panel(r, l.btn_zoom_in, can_in ? btn_bg : SDL_Color{25, 31, 40, 190}, btn_border);
+        draw_icon_centered(r, l.btn_zoom_in, icons.plus, 24, can_in ? text_white : SDL_Color{120, 132, 150, 160});
+        if (flash_active && pressed_btn == HudButtonId::ZoomIn) {
+            SDL_SetRenderDrawColor(r, flash_col.r, flash_col.g, flash_col.b, flash_col.a);
+            SDL_RenderFillRect(r, &l.btn_zoom_in);
+        }
+
+        char zbuf[16];
+        std::snprintf(zbuf, sizeof(zbuf), "%.1fX", zoom_scale);
+        draw_panel(r, l.btn_zoom_reset, zoom_scale > 1.01 ? active_bg : btn_bg, zoom_scale > 1.01 ? active_bd : btn_border);
+        draw_text_centered(r, l.btn_zoom_reset, zbuf, (l.btn_zoom_reset.w >= 60) ? 2 : 1, text_white);
+        if (flash_active && pressed_btn == HudButtonId::ZoomReset) {
+            SDL_SetRenderDrawColor(r, flash_col.r, flash_col.g, flash_col.b, flash_col.a);
+            SDL_RenderFillRect(r, &l.btn_zoom_reset);
+        }
+
+        draw_panel(r, l.btn_zoom_out, can_out ? btn_bg : SDL_Color{25, 31, 40, 190}, btn_border);
+        draw_icon_centered(r, l.btn_zoom_out, icons.minus, 24, can_out ? text_white : SDL_Color{120, 132, 150, 160});
+        if (flash_active && pressed_btn == HudButtonId::ZoomOut) {
+            SDL_SetRenderDrawColor(r, flash_col.r, flash_col.g, flash_col.b, flash_col.a);
+            SDL_RenderFillRect(r, &l.btn_zoom_out);
+        }
+    }
+
     if (!toast_text.empty()) {
         const int tw = measure_text_width(toast_text, 2) + 28;
         const int th = 34;
-        const int ty = vol_panel_open
-            ? std::max(l.top_bar.y + l.top_bar.h + 6, l.vol_panel.y - th - 8)
-            : (l.bottom_dock.y - th - 10);
+        int ty = l.bottom_dock.y - th - 10;
+        if (vol_panel_open) ty = std::max(l.top_bar.y + l.top_bar.h + 6, l.vol_panel.y - th - 8);
+        else if (zoom_panel_open) ty = std::max(l.top_bar.y + l.top_bar.h + 6, l.zoom_panel.y - th - 8);
         SDL_Rect toast_rect {l.bottom_dock.x + (l.bottom_dock.w - tw) / 2, ty, tw, th};
         draw_panel(r, toast_rect, SDL_Color{12, 16, 22, 220}, SDL_Color{150, 210, 255, 200});
         draw_text_centered(r, toast_rect, toast_text, 2, text_white);
@@ -3028,6 +3095,52 @@ int main(int argc, char** argv) {
 
     bool running = true;
     bool vol_panel_open = opts.vol_open;
+    bool zoom_panel_open = false;
+    double zoom_scale = 1.0;
+    double zoom_cx = 0.5;
+    double zoom_cy = 0.5;
+    bool pan_active = false;
+    bool pan_moved = false;
+    bool pan_via_finger = false;
+    SDL_FingerID pan_finger_id = 0;
+    int pan_start_x = 0;
+    int pan_start_y = 0;
+    int pan_last_x = 0;
+    int pan_last_y = 0;
+
+    auto clamp_zoom_center = [&]() {
+        if (zoom_scale <= 1.02) {
+            zoom_scale = 1.0;
+            zoom_cx = 0.5;
+            zoom_cy = 0.5;
+            return;
+        }
+        if (zoom_scale > 4.0) zoom_scale = 4.0;
+        double half = 0.5 / zoom_scale;
+        if (zoom_cx < half) zoom_cx = half;
+        if (zoom_cx > 1.0 - half) zoom_cx = 1.0 - half;
+        if (zoom_cy < half) zoom_cy = half;
+        if (zoom_cy > 1.0 - half) zoom_cy = 1.0 - half;
+    };
+
+    auto compute_zoom_src = [&](int tw, int th) -> SDL_Rect {
+        if (zoom_scale <= 1.01 || tw <= 0 || th <= 0) {
+            return SDL_Rect {0, 0, tw, th};
+        }
+        int sw = std::max(1, static_cast<int>(std::llround(static_cast<double>(tw) / zoom_scale)));
+        int sh = std::max(1, static_cast<int>(std::llround(static_cast<double>(th) / zoom_scale)));
+        int sx = static_cast<int>(std::llround(zoom_cx * tw - sw * 0.5));
+        int sy = static_cast<int>(std::llround(zoom_cy * th - sh * 0.5));
+        sx = std::max(0, std::min(tw - sw, sx));
+        sy = std::max(0, std::min(th - sh, sy));
+        return SDL_Rect {sx, sy, sw, sh};
+    };
+
+    auto format_zoom_toast = [](double s) -> std::string {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "ZOOM %.1fX", s);
+        return std::string(buf);
+    };
     bool ptz_panel_open = opts.ptz_open && has_ptz;
     bool dragging_vol = false;
     bool drag_vol_via_finger = false;
@@ -3242,8 +3355,48 @@ int main(int argc, char** argv) {
 
         if (layout.has_ptz && point_in_rect(px, py, layout.btn_ptz_toggle)) {
             flash(HudButtonId::PtzToggle);
+            vol_panel_open = false;
+            dragging_vol = false;
+            zoom_panel_open = false;
             ptz_panel_open = !ptz_panel_open;
             if (!ptz_panel_open) release_held_ptz();
+            hud_visible = true;
+            hud_last_touch_ms = now_ms;
+            return true;
+        }
+        if (zoom_panel_open) {
+            if (point_in_rect(px, py, layout.btn_zoom_in)) {
+                flash(HudButtonId::ZoomIn);
+                zoom_scale = std::min(4.0, zoom_scale + 0.5);
+                clamp_zoom_center();
+                set_toast(state, format_zoom_toast(zoom_scale));
+                return true;
+            }
+            if (point_in_rect(px, py, layout.btn_zoom_out)) {
+                flash(HudButtonId::ZoomOut);
+                zoom_scale = std::max(1.0, zoom_scale - 0.5);
+                clamp_zoom_center();
+                set_toast(state, format_zoom_toast(zoom_scale));
+                return true;
+            }
+            if (point_in_rect(px, py, layout.btn_zoom_reset)) {
+                flash(HudButtonId::ZoomReset);
+                zoom_scale = 1.0;
+                clamp_zoom_center();
+                set_toast(state, "ZOOM 1.0X");
+                return true;
+            }
+        }
+        if (point_in_rect(px, py, layout.btn_zoom)) {
+            flash(HudButtonId::ZoomToggle);
+            vol_panel_open = false;
+            dragging_vol = false;
+            ptz_panel_open = false;
+            release_held_ptz();
+            devices_modal_open = false;
+            music_modal_open = false;
+            music_bridge.set_fast_poll(false);
+            zoom_panel_open = !zoom_panel_open;
             hud_visible = true;
             hud_last_touch_ms = now_ms;
             return true;
@@ -3259,6 +3412,7 @@ int main(int argc, char** argv) {
             vol_panel_open = false;
             dragging_vol = false;
             ptz_panel_open = false;
+            zoom_panel_open = false;
             music_modal_open = false;
             music_bridge.set_fast_poll(false);
             if (web_setup.is_running()) web_setup.stop();
@@ -3276,6 +3430,7 @@ int main(int argc, char** argv) {
             vol_panel_open = false;
             dragging_vol = false;
             ptz_panel_open = false;
+            zoom_panel_open = false;
             devices_modal_open = false;
             if (web_setup.is_running()) web_setup.stop();
             music_modal_open = !music_modal_open;
@@ -3352,6 +3507,7 @@ int main(int argc, char** argv) {
         }
         if (point_in_rect(px, py, layout.btn_mute)) {
             flash(HudButtonId::Mute);
+            zoom_panel_open = false;
             vol_panel_open = !vol_panel_open;
             if (!vol_panel_open) dragging_vol = false;
             hud_visible = true;
@@ -3367,16 +3523,28 @@ int main(int argc, char** argv) {
         if (point_in_rect(px, py, layout.top_bar) ||
             point_in_rect(px, py, layout.bottom_dock) ||
             (vol_panel_open && point_in_rect(px, py, layout.vol_panel)) ||
+            (zoom_panel_open && point_in_rect(px, py, layout.zoom_panel)) ||
             (layout.has_ptz && ptz_panel_open && point_in_rect(px, py, layout.ptz_panel))) {
             hud_last_touch_ms = now_ms;
             return true;
         }
 
-        if (vol_panel_open || ptz_panel_open) {
+        if (vol_panel_open || ptz_panel_open || zoom_panel_open) {
             vol_panel_open = false;
             dragging_vol = false;
             ptz_panel_open = false;
+            zoom_panel_open = false;
             release_held_ptz();
+            hud_last_touch_ms = now_ms;
+            return true;
+        }
+        if (zoom_scale > 1.01) {
+            pan_active = true;
+            pan_moved = false;
+            pan_via_finger = via_finger;
+            pan_finger_id = finger_id;
+            pan_start_x = pan_last_x = px;
+            pan_start_y = pan_last_y = py;
             hud_last_touch_ms = now_ms;
             return true;
         }
@@ -3438,7 +3606,17 @@ int main(int argc, char** argv) {
                     SDL_GetRendererOutputSize(renderer, &out_w, &out_h);
                     int px = static_cast<int>(ev.tfinger.x * static_cast<float>(out_w));
                     int py = static_cast<int>(ev.tfinger.y * static_cast<float>(out_h));
-                    if (handle_tap(px, py, true, ev.tfinger.fingerId)) need_redraw = true;
+                    if (!hud_visible && zoom_scale > 1.01 &&
+                        !pair_poller.snapshot().active && !devices_modal_open && !music_modal_open) {
+                        pan_active = true;
+                        pan_moved = false;
+                        pan_via_finger = true;
+                        pan_finger_id = ev.tfinger.fingerId;
+                        pan_start_x = pan_last_x = px;
+                        pan_start_y = pan_last_y = py;
+                    } else if (handle_tap(px, py, true, ev.tfinger.fingerId)) {
+                        need_redraw = true;
+                    }
                 } else if (ev.type == SDL_FINGERMOTION) {
                     if (dragging_vol && drag_vol_via_finger && ev.tfinger.fingerId == drag_vol_finger_id) {
                         int out_w = 0, out_h = 0;
@@ -3447,12 +3625,59 @@ int main(int argc, char** argv) {
                         HudLayout layout = compute_hud_layout(out_w, out_h, has_ptz);
                         set_volume_from_bar_y(py, layout.vol_bar_track);
                         need_redraw = true;
+                    } else if (pan_active && pan_via_finger && ev.tfinger.fingerId == pan_finger_id && zoom_scale > 1.01) {
+                        int out_w = 0, out_h = 0;
+                        SDL_GetRendererOutputSize(renderer, &out_w, &out_h);
+                        int px = static_cast<int>(ev.tfinger.x * static_cast<float>(out_w));
+                        int py = static_cast<int>(ev.tfinger.y * static_cast<float>(out_h));
+                        if (!pan_moved && (std::abs(px - pan_start_x) > 10 || std::abs(py - pan_start_y) > 10)) {
+                            pan_moved = true;
+                        }
+                        if (pan_moved && tex_w > 0 && tex_h > 0) {
+                            SDL_Rect dst = compute_letterbox_rect(out_w, out_h, tex_w, tex_h);
+                            if (dst.w > 0 && dst.h > 0) {
+                                zoom_cx -= static_cast<double>(px - pan_last_x) / (dst.w * zoom_scale);
+                                zoom_cy -= static_cast<double>(py - pan_last_y) / (dst.h * zoom_scale);
+                                clamp_zoom_center();
+                                need_redraw = true;
+                            }
+                        }
+                        pan_last_x = px;
+                        pan_last_y = py;
                     }
                 } else if (ev.type == SDL_FINGERUP) {
                     if (dragging_vol && drag_vol_via_finger && ev.tfinger.fingerId == drag_vol_finger_id) {
                         dragging_vol = false;
                     }
+                    if (pan_active && pan_via_finger && ev.tfinger.fingerId == pan_finger_id) {
+                        bool was_tap = !pan_moved;
+                        pan_active = false;
+                        if (was_tap) {
+                            hud_visible = !hud_visible;
+                            hud_last_touch_ms = SDL_GetTicks64();
+                            need_redraw = true;
+                        }
+                    }
                     if (held_via_finger && ev.tfinger.fingerId == held_finger_id && release_held_ptz()) {
+                        need_redraw = true;
+                    }
+                } else if (ev.type == SDL_MULTIGESTURE) {
+                    if (ev.mgesture.numFingers == 2 &&
+                        !pair_poller.snapshot().active && !devices_modal_open && !music_modal_open && !web_setup.is_running()) {
+                        pan_active = false;
+                        pan_moved = true;
+                        double factor = 1.0 + static_cast<double>(ev.mgesture.dDist) * 4.0;
+                        if (factor > 0.5 && factor < 2.0) {
+                            zoom_scale *= factor;
+                            clamp_zoom_center();
+                            need_redraw = true;
+                        }
+                    }
+                } else if (ev.type == SDL_MOUSEWHEEL) {
+                    if (!pair_poller.snapshot().active && !devices_modal_open && !music_modal_open && !web_setup.is_running()) {
+                        zoom_scale += static_cast<double>(ev.wheel.y) * 0.25;
+                        clamp_zoom_center();
+                        set_toast(state, format_zoom_toast(zoom_scale));
                         need_redraw = true;
                     }
                 } else if (ev.type == SDL_MOUSEBUTTONDOWN) {
@@ -3464,7 +3689,16 @@ int main(int argc, char** argv) {
                         SDL_GetRendererOutputSize(renderer, &out_w, &out_h);
                         int px = (win_w > 0) ? (ev.button.x * out_w) / win_w : ev.button.x;
                         int py = (win_h > 0) ? (ev.button.y * out_h) / win_h : ev.button.y;
-                        if (handle_tap(px, py, false, 0)) need_redraw = true;
+                        if (!hud_visible && zoom_scale > 1.01 &&
+                            !pair_poller.snapshot().active && !devices_modal_open && !music_modal_open) {
+                            pan_active = true;
+                            pan_moved = false;
+                            pan_via_finger = false;
+                            pan_start_x = pan_last_x = px;
+                            pan_start_y = pan_last_y = py;
+                        } else if (handle_tap(px, py, false, 0)) {
+                            need_redraw = true;
+                        }
                     }
                 } else if (ev.type == SDL_MOUSEMOTION) {
                     if (dragging_vol && !drag_vol_via_finger && ev.motion.which != SDL_TOUCH_MOUSEID) {
@@ -3475,11 +3709,40 @@ int main(int argc, char** argv) {
                         HudLayout layout = compute_hud_layout(out_w, out_h, has_ptz);
                         set_volume_from_bar_y(py, layout.vol_bar_track);
                         need_redraw = true;
+                    } else if (pan_active && !pan_via_finger && ev.motion.which != SDL_TOUCH_MOUSEID && zoom_scale > 1.01) {
+                        int win_w = 0, win_h = 0, out_w = 0, out_h = 0;
+                        SDL_GetWindowSize(window, &win_w, &win_h);
+                        SDL_GetRendererOutputSize(renderer, &out_w, &out_h);
+                        int px = (win_w > 0) ? (ev.motion.x * out_w) / win_w : ev.motion.x;
+                        int py = (win_h > 0) ? (ev.motion.y * out_h) / win_h : ev.motion.y;
+                        if (!pan_moved && (std::abs(px - pan_start_x) > 8 || std::abs(py - pan_start_y) > 8)) {
+                            pan_moved = true;
+                        }
+                        if (pan_moved && tex_w > 0 && tex_h > 0) {
+                            SDL_Rect dst = compute_letterbox_rect(out_w, out_h, tex_w, tex_h);
+                            if (dst.w > 0 && dst.h > 0) {
+                                zoom_cx -= static_cast<double>(px - pan_last_x) / (dst.w * zoom_scale);
+                                zoom_cy -= static_cast<double>(py - pan_last_y) / (dst.h * zoom_scale);
+                                clamp_zoom_center();
+                                need_redraw = true;
+                            }
+                        }
+                        pan_last_x = px;
+                        pan_last_y = py;
                     }
                 } else if (ev.type == SDL_MOUSEBUTTONUP) {
                     if (ev.button.button == SDL_BUTTON_LEFT &&
                         ev.button.which != SDL_TOUCH_MOUSEID) {
                         if (!drag_vol_via_finger) dragging_vol = false;
+                        if (pan_active && !pan_via_finger) {
+                            bool was_tap = !pan_moved;
+                            pan_active = false;
+                            if (was_tap) {
+                                hud_visible = !hud_visible;
+                                hud_last_touch_ms = SDL_GetTicks64();
+                                need_redraw = true;
+                            }
+                        }
                         if (!held_via_finger && release_held_ptz()) {
                             need_redraw = true;
                         }
@@ -3624,6 +3887,7 @@ int main(int argc, char** argv) {
             vol_panel_open = false;
             dragging_vol = false;
             ptz_panel_open = false;
+            zoom_panel_open = false;
             release_held_ptz();
         }
         if (hud_visible != prev_hud_visible) {
@@ -3743,7 +4007,8 @@ int main(int argc, char** argv) {
             SDL_GetRendererOutputSize(renderer, &out_w, &out_h);
             if (texture && tex_w > 0 && tex_h > 0) {
                 SDL_Rect dst = compute_letterbox_rect(out_w, out_h, tex_w, tex_h);
-                SDL_RenderCopy(renderer, texture, nullptr, &dst);
+                SDL_Rect src = compute_zoom_src(tex_w, tex_h);
+                SDL_RenderCopy(renderer, texture, &src, &dst);
             }
             if (hud_visible) {
                 last_hud_refresh_ms = now_ms;
@@ -3757,7 +4022,11 @@ int main(int argc, char** argv) {
                 int w = state.video_width.load();
                 int h = state.video_height.load();
                 if (is_live && w > 0 && h > 0) {
-                    std::snprintf(top_buf, sizeof(top_buf), "LIVE %dX%d %.1f FPS", w, h, display_fps);
+                    if (zoom_scale > 1.01) {
+                        std::snprintf(top_buf, sizeof(top_buf), "LIVE %dX%d %.1f FPS  %.1fX", w, h, display_fps, zoom_scale);
+                    } else {
+                        std::snprintf(top_buf, sizeof(top_buf), "LIVE %dX%d %.1f FPS", w, h, display_fps);
+                    }
                 } else {
                     std::snprintf(top_buf, sizeof(top_buf), "%s", status_text.c_str());
                 }
@@ -3773,7 +4042,9 @@ int main(int argc, char** argv) {
                 }
                 draw_hud_overlay(renderer, layout, icons, is_live, top_buf,
                                  state.muted.load(), state.volume_pct.load(),
-                                 vol_panel_open, ptz_panel_open, is_fullscreen,
+                                 vol_panel_open, ptz_panel_open,
+                                 zoom_panel_open, zoom_scale,
+                                 is_fullscreen,
                                  update_available.load(),
                                  devices_modal_open,
                                  music_modal_open, music_state.playing,
