@@ -1249,6 +1249,7 @@ struct IconSet {
     SDL_Texture* devices = nullptr;
     SDL_Texture* music = nullptr;
     SDL_Texture* zoom = nullptr;
+    SDL_Texture* track = nullptr;
 
     template <typename Fn>
     static SDL_Texture* bake(SDL_Renderer* r, int sz, Fn sdf) {
@@ -1413,6 +1414,22 @@ struct IconSet {
             float handle = sd_segment(x, y, 0.19f, 0.19f, 0.58f, 0.58f) - 0.095f;
             return std::min(ring, handle);
         });
+        track = bake(r, kSz, [](float x, float y) {
+            // Focus brackets + center target ring (auto-track icon)
+            float sw = 0.080f;
+            float c = 0.62f;
+            float a = 0.28f;
+            float d = sd_segment(x, y, -c, -c, -a, -c) - sw;
+            d = std::min(d, sd_segment(x, y, -c, -c, -c, -a) - sw);
+            d = std::min(d, sd_segment(x, y,  a, -c,  c, -c) - sw);
+            d = std::min(d, sd_segment(x, y,  c, -c,  c, -a) - sw);
+            d = std::min(d, sd_segment(x, y, -c,  c, -a,  c) - sw);
+            d = std::min(d, sd_segment(x, y, -c,  c, -c,  a) - sw);
+            d = std::min(d, sd_segment(x, y,  a,  c,  c,  c) - sw);
+            d = std::min(d, sd_segment(x, y,  c,  c,  c,  a) - sw);
+            d = std::min(d, std::fabs(sd_circle(x, y, 0.0f, 0.0f, 0.22f)) - 0.075f);
+            return d;
+        });
     }
 
     void destroy() {
@@ -1420,7 +1437,7 @@ struct IconSet {
         kill(speaker_mute); kill(speaker_low); kill(speaker_mid); kill(speaker_high);
         kill(ptz); kill(full_enter); kill(full_exit); kill(account); kill(close_x);
         kill(home); kill(chev_up); kill(chev_down); kill(chev_left); kill(chev_right);
-        kill(plus); kill(minus); kill(update); kill(devices); kill(music); kill(zoom);
+        kill(plus); kill(minus); kill(update); kill(devices); kill(music); kill(zoom); kill(track);
     }
 };
 
@@ -1458,12 +1475,14 @@ enum class HudButtonId {
     ZoomIn = 23,
     ZoomOut = 24,
     ZoomReset = 25,
+    TrackToggle = 26,
 };
 
 struct HudLayout {
     SDL_Rect top_bar {};
     SDL_Rect bottom_dock {};
     SDL_Rect btn_ptz_toggle {};
+    SDL_Rect btn_track {};
     SDL_Rect btn_zoom {};
     SDL_Rect btn_music {};
     SDL_Rect btn_update {};
@@ -1512,9 +1531,9 @@ HudLayout compute_hud_layout(int out_w, int out_h, bool has_ptz) {
 
     const int dock_h = (out_h >= 400) ? 68 : 58;
     const int pad = 10;
-    const int gap = (out_w >= 700) ? 10 : 8;
-    const int count = has_ptz ? 5 : 4;
-    const int bw = (out_w >= 700) ? 68 : 54;
+    const int gap = (out_w >= 700) ? 8 : 6;
+    const int count = has_ptz ? 6 : 4;
+    const int bw = (out_w >= 700) ? 62 : 48;
     const int bh = dock_h - 16;
     const int dock_w = pad * 2 + bw * count + gap * (count - 1);
     const int dock_x = (out_w - dock_w) / 2;
@@ -1526,8 +1545,10 @@ HudLayout compute_hud_layout(int out_w, int out_h, bool has_ptz) {
     l.btn_mute = SDL_Rect {bx + (bw + gap) * col++, by, bw, bh};
     if (has_ptz) {
         l.btn_ptz_toggle = SDL_Rect {bx + (bw + gap) * col++, by, bw, bh};
+        l.btn_track = SDL_Rect {bx + (bw + gap) * col++, by, bw, bh};
     } else {
         l.btn_ptz_toggle = SDL_Rect {};
+        l.btn_track = SDL_Rect {};
     }
     l.btn_zoom = SDL_Rect {bx + (bw + gap) * col++, by, bw, bh};
     l.btn_music = SDL_Rect {bx + (bw + gap) * col++, by, bw, bh};
@@ -1607,6 +1628,7 @@ void draw_hud_overlay(SDL_Renderer* r, const HudLayout& l, const IconSet& icons,
                       bool is_live, const std::string& top_status,
                       bool muted, int volume_pct, bool vol_panel_open,
                       bool ptz_panel_open,
+                      bool track_enabled,
                       bool zoom_panel_open, double zoom_scale,
                       bool is_fullscreen,
                       bool update_available,
@@ -1715,13 +1737,17 @@ void draw_hud_overlay(SDL_Renderer* r, const HudLayout& l, const IconSet& icons,
     const SDL_Color& vol_btn_bg = (muted || eff_vol_btn <= 0) ? muted_bg : active_bg;
     const SDL_Color& vol_btn_bd = (muted || eff_vol_btn <= 0) ? muted_bd : active_bd;
     draw_icon_btn(l.btn_mute, spk_icon, 32, vol_btn_active, vol_btn_bg, vol_btn_bd, HudButtonId::Mute);
+    const SDL_Color music_on_bg {22, 163, 74, 238};
+    const SDL_Color music_on_bd {134, 239, 172, 255};
     if (l.has_ptz) {
-        draw_icon_btn(l.btn_ptz_toggle, icons.ptz, 32, ptz_panel_open, active_bg, active_bd, HudButtonId::PtzToggle);
+        draw_icon_btn(l.btn_ptz_toggle, icons.ptz, 30, ptz_panel_open, active_bg, active_bd, HudButtonId::PtzToggle);
+        draw_icon_btn(l.btn_track, icons.track, 28, track_enabled, music_on_bg, music_on_bd, HudButtonId::TrackToggle);
+        if (track_enabled) {
+            draw_status_dot(r, l.btn_track.x + l.btn_track.w - 10, l.btn_track.y + 10, 4, SDL_Color{134, 239, 172, 255});
+        }
     }
     const bool zoom_active = zoom_panel_open || zoom_scale > 1.01;
     draw_icon_btn(l.btn_zoom, icons.zoom, 28, zoom_active, active_bg, active_bd, HudButtonId::ZoomToggle);
-    const SDL_Color music_on_bg {22, 163, 74, 238};
-    const SDL_Color music_on_bd {134, 239, 172, 255};
     draw_icon_btn(l.btn_music, icons.music, 30, music_playing || music_modal_open,
                   music_playing ? music_on_bg : active_bg,
                   music_playing ? music_on_bd : active_bd,
@@ -1946,6 +1972,16 @@ static bool simple_json_bool(const std::string& json, const std::string& key, bo
     if (json.compare(pos + 1, 4, "true") == 0) return true;
     if (json.compare(pos + 1, 5, "false") == 0) return false;
     return def;
+}
+
+static double simple_json_double(const std::string& json, const std::string& key, double def = 0.0) {
+    std::string pat = "\"" + key + "\"";
+    size_t pos = json.find(pat);
+    if (pos == std::string::npos) return def;
+    pos = json.find(':', pos + pat.size());
+    if (pos == std::string::npos) return def;
+    while (pos + 1 < json.size() && (json[pos + 1] == ' ' || json[pos + 1] == '\t')) ++pos;
+    return std::atof(json.c_str() + pos + 1);
 }
 
 static std::string json_escape_str(const std::string& s) {
@@ -2560,6 +2596,183 @@ private:
     std::thread worker_;
 };
 
+struct TrackState {
+    bool reachable = false;
+    bool enabled = false;
+    bool busy = false;
+    std::string state;
+    std::string source;
+    bool has_target = false;
+    double tx = 0.0;
+    double ty = 0.0;
+    double tw = 0.0;
+    double th = 0.0;
+};
+
+static bool parse_track_state(const std::string& json, TrackState& out) {
+    if (json.empty() ||
+        (json.find("\"ok\": true") == std::string::npos &&
+         json.find("\"ok\":true") == std::string::npos)) {
+        return false;
+    }
+    out.reachable = true;
+    out.enabled = simple_json_bool(json, "enabled", false);
+    out.state = simple_json_str(json, "state");
+    out.source = simple_json_str(json, "source");
+    out.has_target = false;
+    size_t tpos = json.find("\"target\"");
+    if (tpos != std::string::npos) {
+        size_t colon = json.find(':', tpos + 8);
+        if (colon != std::string::npos) {
+            size_t v = colon + 1;
+            while (v < json.size() && (json[v] == ' ' || json[v] == '\t')) ++v;
+            if (v < json.size() && json[v] == '{') {
+                size_t te = json.find('}', v);
+                if (te != std::string::npos) {
+                    std::string tobj = json.substr(v, te - v + 1);
+                    out.tx = simple_json_double(tobj, "x", 0.0);
+                    out.ty = simple_json_double(tobj, "y", 0.0);
+                    out.tw = simple_json_double(tobj, "w", 0.0);
+                    out.th = simple_json_double(tobj, "h", 0.0);
+                    if (out.tw > 0.001 && out.th > 0.001) out.has_target = true;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+class TrackBridge {
+public:
+    TrackBridge(int port, SharedState& toast_state) : port_(port), toast_state_(toast_state) {}
+    ~TrackBridge() { stop(); }
+
+    void start() {
+        stop_flag_.store(false);
+        if (!worker_.joinable()) {
+            worker_ = std::thread(&TrackBridge::loop, this);
+        }
+    }
+
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            stop_flag_.store(true);
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) worker_.join();
+    }
+
+    TrackState snapshot() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return state_;
+    }
+
+    void toggle() {
+        bool want = false;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (state_.busy) return;
+            want = !state_.enabled;
+            state_.busy = true;
+            queue_.push_back(Cmd{CmdKind::Toggle, want});
+        }
+        cv_.notify_one();
+    }
+
+    void notify_manual_ptz() {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!state_.enabled) return;
+        for (const auto& c : queue_) {
+            if (c.kind == CmdKind::Pause) return;
+        }
+        queue_.push_back(Cmd{CmdKind::Pause, false});
+        cv_.notify_one();
+    }
+
+private:
+    enum class CmdKind { Toggle, Pause };
+    struct Cmd {
+        CmdKind kind = CmdKind::Toggle;
+        bool enable = false;
+    };
+
+    void exec_refresh() {
+        std::string resp = local_http_request(port_, "GET", "/internal/track/status", "", 2);
+        TrackState next;
+        bool ok = parse_track_state(resp, next);
+        std::lock_guard<std::mutex> lock(mu_);
+        if (ok) {
+            next.busy = !queue_.empty();
+            state_ = std::move(next);
+            enabled_poll_.store(state_.enabled);
+        } else {
+            state_.reachable = false;
+            state_.busy = !queue_.empty();
+        }
+    }
+
+    void exec_cmd(const Cmd& c) {
+        if (c.kind == CmdKind::Pause) {
+            local_http_request(port_, "POST", "/internal/track/pause", "{}", 2);
+            return;
+        }
+        std::string body = std::string("{\"enabled\":") + (c.enable ? "true" : "false") + "}";
+        std::string resp = local_http_request(port_, "POST", "/internal/track/toggle", body, 6);
+        TrackState next;
+        if (parse_track_state(resp, next)) {
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                next.busy = !queue_.empty();
+                state_ = std::move(next);
+                enabled_poll_.store(state_.enabled);
+            }
+            set_toast(toast_state_, next.enabled ? "AUTO TRACK ON" : "AUTO TRACK OFF");
+        } else {
+            std::lock_guard<std::mutex> lock(mu_);
+            state_.busy = !queue_.empty();
+            set_toast(toast_state_, "TRACK FAILED");
+        }
+    }
+
+    void loop() {
+        while (!stop_flag_.load()) {
+            Cmd cmd;
+            bool has_cmd = false;
+            {
+                std::unique_lock<std::mutex> lock(mu_);
+                int wait_ms = enabled_poll_.load() ? 1000 : 3000;
+                cv_.wait_for(lock, std::chrono::milliseconds(wait_ms), [&]() {
+                    return stop_flag_.load() || !queue_.empty() || first_run_;
+                });
+                if (stop_flag_.load()) break;
+                first_run_ = false;
+                if (!queue_.empty()) {
+                    cmd = std::move(queue_.front());
+                    queue_.pop_front();
+                    has_cmd = true;
+                }
+            }
+            if (has_cmd) {
+                exec_cmd(cmd);
+            } else {
+                exec_refresh();
+            }
+        }
+    }
+
+    int port_;
+    SharedState& toast_state_;
+    std::atomic<bool> stop_flag_{false};
+    std::atomic<bool> enabled_poll_{false};
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    TrackState state_;
+    std::deque<Cmd> queue_;
+    bool first_run_ = true;
+    std::thread worker_;
+};
+
 struct MusicModalRects {
     SDL_Rect card {};
     SDL_Rect btn_prev {};
@@ -2931,6 +3144,10 @@ int main(int argc, char** argv) {
     int music_ui_timer_min = 30;
     std::string last_music_key;
 
+    TrackBridge track_bridge(8088, state);
+    track_bridge.start();
+    std::string last_track_key;
+
     std::mutex update_mu;
     FscUpdateInfo update_info {};
     std::atomic<bool> update_available{false};
@@ -3074,6 +3291,7 @@ int main(int argc, char** argv) {
 
     auto release_held_ptz = [&]() -> bool {
         if (held_ptz_btn == HudButtonId::None) return false;
+        track_bridge.notify_manual_ptz();
         if (!held_continuous) {
             fsc_ptz_move(ptz, held_ptz_cmd.c_str(), 1, (held_ptz_label + " 1").c_str());
         } else {
@@ -3344,13 +3562,13 @@ int main(int argc, char** argv) {
         };
 
         if (layout.has_ptz && ptz_panel_open) {
-            if (point_in_rect(px, py, layout.btn_ptz_up))    { begin_hold(HudButtonId::PtzUp, "up", "UP"); return true; }
-            if (point_in_rect(px, py, layout.btn_ptz_down))  { begin_hold(HudButtonId::PtzDown, "down", "DOWN"); return true; }
-            if (point_in_rect(px, py, layout.btn_ptz_left))  { begin_hold(HudButtonId::PtzLeft, "left", "LEFT"); return true; }
-            if (point_in_rect(px, py, layout.btn_ptz_right)) { begin_hold(HudButtonId::PtzRight, "right", "RIGHT"); return true; }
-            if (point_in_rect(px, py, layout.btn_ptz_home))  { flash(HudButtonId::PtzHome); fsc_ptz_move(ptz, "home", 0, "HOME"); return true; }
-            if (point_in_rect(px, py, layout.btn_ptz_p1))    { flash(HudButtonId::PtzP1); fsc_ptz_go_preset(ptz, 1); return true; }
-            if (point_in_rect(px, py, layout.btn_ptz_p2))    { flash(HudButtonId::PtzP2); fsc_ptz_go_preset(ptz, 2); return true; }
+            if (point_in_rect(px, py, layout.btn_ptz_up))    { track_bridge.notify_manual_ptz(); begin_hold(HudButtonId::PtzUp, "up", "UP"); return true; }
+            if (point_in_rect(px, py, layout.btn_ptz_down))  { track_bridge.notify_manual_ptz(); begin_hold(HudButtonId::PtzDown, "down", "DOWN"); return true; }
+            if (point_in_rect(px, py, layout.btn_ptz_left))  { track_bridge.notify_manual_ptz(); begin_hold(HudButtonId::PtzLeft, "left", "LEFT"); return true; }
+            if (point_in_rect(px, py, layout.btn_ptz_right)) { track_bridge.notify_manual_ptz(); begin_hold(HudButtonId::PtzRight, "right", "RIGHT"); return true; }
+            if (point_in_rect(px, py, layout.btn_ptz_home))  { flash(HudButtonId::PtzHome); track_bridge.notify_manual_ptz(); fsc_ptz_move(ptz, "home", 0, "HOME"); return true; }
+            if (point_in_rect(px, py, layout.btn_ptz_p1))    { flash(HudButtonId::PtzP1); track_bridge.notify_manual_ptz(); fsc_ptz_go_preset(ptz, 1); return true; }
+            if (point_in_rect(px, py, layout.btn_ptz_p2))    { flash(HudButtonId::PtzP2); track_bridge.notify_manual_ptz(); fsc_ptz_go_preset(ptz, 2); return true; }
         }
 
         if (layout.has_ptz && point_in_rect(px, py, layout.btn_ptz_toggle)) {
@@ -3360,6 +3578,13 @@ int main(int argc, char** argv) {
             zoom_panel_open = false;
             ptz_panel_open = !ptz_panel_open;
             if (!ptz_panel_open) release_held_ptz();
+            hud_visible = true;
+            hud_last_touch_ms = now_ms;
+            return true;
+        }
+        if (layout.has_ptz && point_in_rect(px, py, layout.btn_track)) {
+            flash(HudButtonId::TrackToggle);
+            track_bridge.toggle();
             hud_visible = true;
             hud_last_touch_ms = now_ms;
             return true;
@@ -3802,6 +4027,18 @@ int main(int argc, char** argv) {
             need_redraw = true;
         }
         MusicState music_state = music_bridge.snapshot();
+        TrackState track_state = track_bridge.snapshot();
+        std::string cur_track_key = std::string(track_state.enabled ? "1" : "0") + ":" +
+            (track_state.busy ? "1" : "0") + ":" +
+            track_state.state + ":" +
+            (track_state.has_target ? (std::to_string(static_cast<int>(track_state.tx * 1000)) + "," +
+                                       std::to_string(static_cast<int>(track_state.ty * 1000)) + "," +
+                                       std::to_string(static_cast<int>(track_state.tw * 1000)) + "," +
+                                       std::to_string(static_cast<int>(track_state.th * 1000))) : "");
+        if (cur_track_key != last_track_key) {
+            last_track_key = cur_track_key;
+            need_redraw = true;
+        }
         std::string cur_music_key = std::string(music_state.reachable ? "1" : "0") + ":" +
             (music_state.playing ? "1" : "0") + ":" +
             (music_state.busy ? "1" : "0") + ":" +
@@ -4009,6 +4246,31 @@ int main(int argc, char** argv) {
                 SDL_Rect dst = compute_letterbox_rect(out_w, out_h, tex_w, tex_h);
                 SDL_Rect src = compute_zoom_src(tex_w, tex_h);
                 SDL_RenderCopy(renderer, texture, &src, &dst);
+                if (track_state.enabled && track_state.has_target && src.w > 0 && src.h > 0) {
+                    int fx1 = static_cast<int>(std::llround(track_state.tx * tex_w));
+                    int fy1 = static_cast<int>(std::llround(track_state.ty * tex_h));
+                    int fx2 = static_cast<int>(std::llround((track_state.tx + track_state.tw) * tex_w));
+                    int fy2 = static_cast<int>(std::llround((track_state.ty + track_state.th) * tex_h));
+                    int sx1 = std::max(src.x, fx1);
+                    int sy1 = std::max(src.y, fy1);
+                    int sx2 = std::min(src.x + src.w, fx2);
+                    int sy2 = std::min(src.y + src.h, fy2);
+                    if (sx2 > sx1 && sy2 > sy1) {
+                        int dx = dst.x + ((sx1 - src.x) * dst.w) / src.w;
+                        int dy = dst.y + ((sy1 - src.y) * dst.h) / src.h;
+                        int dw = ((sx2 - sx1) * dst.w) / src.w;
+                        int dh = ((sy2 - sy1) * dst.h) / src.h;
+                        if (dw >= 8 && dh >= 8) {
+                            SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+                            SDL_SetRenderDrawColor(renderer, 74, 222, 128, 220);
+                            SDL_Rect b1{dx, dy, dw, dh};
+                            SDL_Rect b2{dx + 1, dy + 1, dw - 2, dh - 2};
+                            SDL_RenderDrawRect(renderer, &b1);
+                            SDL_RenderDrawRect(renderer, &b2);
+                            SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_NONE);
+                        }
+                    }
+                }
             }
             if (hud_visible) {
                 last_hud_refresh_ms = now_ms;
@@ -4022,10 +4284,14 @@ int main(int argc, char** argv) {
                 int w = state.video_width.load();
                 int h = state.video_height.load();
                 if (is_live && w > 0 && h > 0) {
+                    const char* trk_sfx = "";
+                    if (track_state.enabled) {
+                        trk_sfx = (track_state.state == "locked") ? "  LOCK" : "  TRACK";
+                    }
                     if (zoom_scale > 1.01) {
-                        std::snprintf(top_buf, sizeof(top_buf), "LIVE %dX%d %.1f FPS  %.1fX", w, h, display_fps, zoom_scale);
+                        std::snprintf(top_buf, sizeof(top_buf), "LIVE %dX%d %.1f FPS  %.1fX%s", w, h, display_fps, zoom_scale, trk_sfx);
                     } else {
-                        std::snprintf(top_buf, sizeof(top_buf), "LIVE %dX%d %.1f FPS", w, h, display_fps);
+                        std::snprintf(top_buf, sizeof(top_buf), "LIVE %dX%d %.1f FPS%s", w, h, display_fps, trk_sfx);
                     }
                 } else {
                     std::snprintf(top_buf, sizeof(top_buf), "%s", status_text.c_str());
@@ -4043,6 +4309,7 @@ int main(int argc, char** argv) {
                 draw_hud_overlay(renderer, layout, icons, is_live, top_buf,
                                  state.muted.load(), state.volume_pct.load(),
                                  vol_panel_open, ptz_panel_open,
+                                 track_state.enabled,
                                  zoom_panel_open, zoom_scale,
                                  is_fullscreen,
                                  update_available.load(),
@@ -4073,6 +4340,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    track_bridge.stop();
     music_bridge.stop();
     pair_poller.stop();
     update_stop.store(true);

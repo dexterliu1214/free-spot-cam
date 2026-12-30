@@ -11,6 +11,7 @@ import hashlib
 import hmac
 import http.cookies
 import http.cookiejar
+import importlib.util
 import ipaddress
 import json
 import math
@@ -1124,6 +1125,555 @@ class SpeakerAudioManager:
         return True, self.get_status()
 
 
+# MARK: - Baby Auto-Tracking Manager (OpenCV DNN YuNet + MobileNet-SSD + Motion)
+
+class BabyTrackerManager:
+    FRAME_W = 320
+    FRAME_H = 180
+    FRAME_BYTES = 320 * 180 * 3
+    DEADZONE_X = 0.18
+    DEADZONE_Y = 0.18
+    MOVE_COOLDOWN_SEC = 2.4
+    MANUAL_PAUSE_SEC = 8.0
+    TARGET_LOST_SEC = 4.0
+    SSD_INTERVAL_SEC = 1.8
+    CONFIRM_FRAMES = 2
+    EMA_ALPHA = 0.55
+
+    def __init__(self, base_dir: Path, rtsp_host: str, ptz: SpotCamCloudPtz, dry_run: bool = False):
+        self.base_dir = base_dir
+        self.models_dir = base_dir / "models"
+        self.rtsp_host = rtsp_host
+        self.ptz = ptz
+        self.dry_run = bool(dry_run)
+
+        self.lock = threading.Lock()
+        self.enabled = False
+        self.state = "off"
+        self.source = "none"
+        self.target: Optional[dict] = None
+        self.last_move = ""
+        self.last_move_time = 0.0
+        self.last_seen_time = 0.0
+        self.manual_pause_until = 0.0
+        self.moves_count = 0
+        self.last_error = ""
+
+        self.ema_x: Optional[float] = None
+        self.ema_y: Optional[float] = None
+        self.confirm_count = 0
+        self._last_ssd_time = 0.0
+        self._prev_gray = None
+        self._last_motion_pt: Optional[Tuple[float, float]] = None
+
+        self._cv2 = None
+        self._np = None
+        self._face_det = None
+        self._person_net = None
+        self._models_loaded = False
+        self.models_ready = False
+
+        self._stop_evt = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._ff_proc: Optional[subprocess.Popen] = None
+        self._gen = 0
+
+    def _model_paths(self) -> Tuple[Path, Path, Path]:
+        return (
+            self.models_dir / "face_detection_yunet_2023mar.onnx",
+            self.models_dir / "MobileNetSSD_deploy.prototxt",
+            self.models_dir / "MobileNetSSD_deploy.caffemodel",
+        )
+
+    def _check_models_available(self) -> bool:
+        if self._models_loaded:
+            return self.models_ready
+        if importlib.util.find_spec("cv2") is None or importlib.util.find_spec("numpy") is None:
+            return False
+        face_p, proto_p, caffe_p = self._model_paths()
+        return face_p.is_file() or (proto_p.is_file() and caffe_p.is_file())
+
+    def _ensure_models(self) -> Tuple[bool, str]:
+        if self._models_loaded:
+            return True, ""
+        try:
+            import cv2
+            import numpy as np
+        except Exception as exc:
+            return False, f"未安裝 OpenCV ({exc})"
+
+        try:
+            cv2.setNumThreads(2)
+        except Exception:
+            pass
+        self._cv2 = cv2
+        self._np = np
+        face_p, proto_p, caffe_p = self._model_paths()
+
+        face_det = None
+        if face_p.is_file() and hasattr(cv2, "FaceDetectorYN"):
+            try:
+                face_det = cv2.FaceDetectorYN.create(
+                    str(face_p), "", (self.FRAME_W, self.FRAME_H), 0.55, 0.3, 5
+                )
+            except Exception as exc:
+                print(f"[track] YuNet load failed: {exc}", flush=True)
+
+        person_net = None
+        if proto_p.is_file() and caffe_p.is_file():
+            try:
+                person_net = cv2.dnn.readNetFromCaffe(str(proto_p), str(caffe_p))
+            except Exception as exc:
+                print(f"[track] MobileNet-SSD load failed: {exc}", flush=True)
+
+        self._face_det = face_det
+        self._person_net = person_net
+        self._models_loaded = True
+        self.models_ready = bool(face_det or person_net)
+        print(
+            f"[track] OpenCV {cv2.__version__} ready (yunet={bool(face_det)}, ssd={bool(person_net)})",
+            flush=True,
+        )
+        return True, ""
+
+    def is_enabled(self) -> bool:
+        with self.lock:
+            return self.enabled
+
+    def notify_manual_ptz(self) -> None:
+        with self.lock:
+            self.manual_pause_until = time.time() + self.MANUAL_PAUSE_SEC
+            self.confirm_count = 0
+            self._prev_gray = None
+            self._last_motion_pt = None
+            if self.enabled:
+                self.state = "paused"
+
+    def get_status(self) -> dict:
+        now = time.time()
+        models_ok = self._check_models_available()
+        with self.lock:
+            ago = round(max(0.0, now - self.last_move_time), 1) if self.last_move_time > 0 else None
+            return {
+                "ok": True,
+                "enabled": self.enabled,
+                "state": self.state,
+                "source": self.source,
+                "target": dict(self.target) if self.target else None,
+                "last_move": self.last_move,
+                "last_move_ago": ago,
+                "moves_count": self.moves_count,
+                "ptz_enabled": self.ptz.enabled,
+                "models_ready": models_ok,
+                "dry_run": self.dry_run,
+                "error": self.last_error,
+            }
+
+    def _terminate_ff(self, proc: Optional[subprocess.Popen]) -> None:
+        if not proc or proc.poll() is not None:
+            return
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=1.5)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
+
+    def _pick_candidate(self, cands: List[Tuple[float, dict]]) -> Optional[dict]:
+        if not cands:
+            return None
+        with self.lock:
+            ref_x = self.ema_x
+            ref_y = self.ema_y
+            recent = (self.last_seen_time > 0 and (time.time() - self.last_seen_time) < self.TARGET_LOST_SEC)
+        if recent and ref_x is not None and ref_y is not None and len(cands) > 1:
+            cands.sort(key=lambda item: (item[1]["cx"] - ref_x) ** 2 + (item[1]["cy"] - ref_y) ** 2)
+            return cands[0][1]
+        cands.sort(key=lambda item: item[0], reverse=True)
+        return cands[0][1]
+
+    def detect_frame(self, frame_bgr, prev_gray, allow_motion: bool, allow_ssd: bool = True) -> Tuple[Optional[dict], str]:
+        if self._cv2 is None or self._np is None:
+            ok, _ = self._ensure_models()
+            if not ok:
+                return None, "none"
+        cv2 = self._cv2
+        np = self._np
+        h, w = frame_bgr.shape[:2]
+
+        # 1. YuNet face detector (fast, handles wrapped/sleeping baby facing camera)
+        if self._face_det is not None:
+            try:
+                self._face_det.setInputSize((w, h))
+                _, faces = self._face_det.detect(frame_bgr)
+                if faces is not None and len(faces) > 0:
+                    cands: List[Tuple[float, dict]] = []
+                    for f in faces:
+                        fx, fy, fw, fh = float(f[0]), float(f[1]), float(f[2]), float(f[3])
+                        score = float(f[14]) if len(f) > 14 else 0.6
+                        nx = max(0.0, min(1.0, fx / w))
+                        ny = max(0.0, min(1.0, fy / h))
+                        nw = max(0.0, min(1.0 - nx, fw / w))
+                        nh = max(0.0, min(1.0 - ny, fh / h))
+                        if nw * nh >= 0.002:
+                            cands.append((score, {
+                                "x": nx, "y": ny, "w": nw, "h": nh,
+                                "cx": nx + 0.5 * nw, "cy": ny + 0.5 * nh,
+                            }))
+                    best = self._pick_candidate(cands)
+                    if best:
+                        self._last_motion_pt = None
+                        return best, "face"
+            except Exception as exc:
+                print(f"[track] YuNet infer error: {exc}", flush=True)
+
+        # 2. MobileNet-SSD person detector (class 15, works when facing away/crawling)
+        if allow_ssd and self._person_net is not None:
+            self._last_ssd_time = time.time()
+            try:
+                blob = cv2.dnn.blobFromImage(frame_bgr, 0.007843, (300, 300), 127.5)
+                self._person_net.setInput(blob)
+                dets = self._person_net.forward()
+                cands = []
+                for i in range(dets.shape[2]):
+                    cls_id = int(dets[0, 0, i, 1])
+                    conf = float(dets[0, 0, i, 2])
+                    if cls_id != 15 or conf < 0.42:
+                        continue
+                    x1 = max(0.0, min(1.0, float(dets[0, 0, i, 3])))
+                    y1 = max(0.0, min(1.0, float(dets[0, 0, i, 4])))
+                    x2 = max(0.0, min(1.0, float(dets[0, 0, i, 5])))
+                    y2 = max(0.0, min(1.0, float(dets[0, 0, i, 6])))
+                    nw = x2 - x1
+                    nh = y2 - y1
+                    area = nw * nh
+                    if area < 0.008 or area > 0.85:
+                        continue
+                    cands.append((conf, {
+                        "x": x1, "y": y1, "w": nw, "h": nh,
+                        "cx": x1 + 0.5 * nw, "cy": y1 + 0.42 * nh,
+                    }))
+                best = self._pick_candidate(cands)
+                if best:
+                    self._last_motion_pt = None
+                    return best, "person"
+            except Exception as exc:
+                print(f"[track] SSD infer error: {exc}", flush=True)
+
+        # 3. Stationary motion centroid fallback (useful for IR night vision)
+        if allow_motion and prev_gray is not None:
+            try:
+                gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+                gray = cv2.GaussianBlur(gray, (5, 5), 0)
+                diff = cv2.absdiff(prev_gray, gray)
+                _, thresh = cv2.threshold(diff, 24, 255, cv2.THRESH_BINARY)
+                kernel = np.ones((7, 7), np.uint8)
+                thresh = cv2.dilate(thresh, kernel, iterations=2)
+                contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                frame_area = float(w * h)
+                best_cnt = None
+                best_area = 0.0
+                for cnt in contours:
+                    area = cv2.contourArea(cnt)
+                    frac = area / frame_area
+                    if 0.012 <= frac <= 0.45 and area > best_area:
+                        best_area = area
+                        best_cnt = cnt
+                if best_cnt is not None:
+                    rx, ry, rw, rh = cv2.boundingRect(best_cnt)
+                    nx, ny, nw, nh = rx / w, ry / h, rw / w, rh / h
+                    cx, cy = nx + 0.5 * nw, ny + 0.5 * nh
+                    prev_pt = self._last_motion_pt
+                    self._last_motion_pt = (cx, cy)
+                    if prev_pt is not None:
+                        dist = math.hypot(cx - prev_pt[0], cy - prev_pt[1])
+                        if dist <= 0.15:
+                            return {
+                                "x": nx, "y": ny, "w": nw, "h": nh,
+                                "cx": cx, "cy": cy,
+                            }, "motion"
+                else:
+                    self._last_motion_pt = None
+            except Exception as exc:
+                print(f"[track] Motion fallback error: {exc}", flush=True)
+        else:
+            self._last_motion_pt = None
+
+        return None, "none"
+
+    def process_detection(self, det: Optional[dict], source: str, now: float) -> Optional[Tuple[str, int]]:
+        with self.lock:
+            if det is None:
+                if self.last_seen_time > 0 and (now - self.last_seen_time) > self.TARGET_LOST_SEC:
+                    self.target = None
+                    self.source = "none"
+                    self.ema_x = None
+                    self.ema_y = None
+                    self.confirm_count = 0
+                if now < self.manual_pause_until:
+                    self.state = "paused"
+                elif self.last_move_time > 0 and (now - self.last_move_time) < self.MOVE_COOLDOWN_SEC:
+                    self.state = "cooldown"
+                else:
+                    self.state = "searching"
+                return None
+
+            self.last_seen_time = now
+            self.target = {k: round(float(det[k]), 4) for k in ("x", "y", "w", "h", "cx", "cy")}
+            self.source = source
+            cx = float(det["cx"])
+            cy = float(det["cy"])
+            if self.ema_x is None or self.ema_y is None:
+                self.ema_x = cx
+                self.ema_y = cy
+            else:
+                self.ema_x = self.EMA_ALPHA * cx + (1.0 - self.EMA_ALPHA) * self.ema_x
+                self.ema_y = self.EMA_ALPHA * cy + (1.0 - self.EMA_ALPHA) * self.ema_y
+
+            if now < self.manual_pause_until:
+                self.state = "paused"
+                self.confirm_count = 0
+                return None
+            if self.last_move_time > 0 and (now - self.last_move_time) < self.MOVE_COOLDOWN_SEC:
+                self.state = "cooldown"
+                self.confirm_count = 0
+                return None
+
+            dx = self.ema_x - 0.5
+            dy = self.ema_y - 0.5
+            if abs(dx) <= self.DEADZONE_X and abs(dy) <= self.DEADZONE_Y:
+                self.state = "locked"
+                self.confirm_count = 0
+                return None
+
+            self.confirm_count += 1
+            if self.confirm_count < self.CONFIRM_FRAMES:
+                self.state = "tracking"
+                return None
+
+            if abs(dx) >= abs(dy):
+                cmd = "right" if dx > 0 else "left"
+                angle = max(2, min(12, int(round(abs(dx) * 26))))
+            else:
+                cmd = "down" if dy > 0 else "up"
+                angle = max(2, min(8, int(round(abs(dy) * 20))))
+
+            self.confirm_count = 0
+            self.state = "moving"
+            self.last_move_time = now
+            self.last_move = f"{cmd} {angle}"
+            self.moves_count += 1
+            self._prev_gray = None
+            self._last_motion_pt = None
+            return cmd, angle
+
+    @staticmethod
+    def _read_exact(stream, nbytes: int, stop_evt: threading.Event) -> Optional[bytes]:
+        buf = bytearray()
+        while len(buf) < nbytes and not stop_evt.is_set():
+            chunk = stream.read(nbytes - len(buf))
+            if not chunk:
+                return None
+            buf.extend(chunk)
+        if len(buf) < nbytes:
+            return None
+        return bytes(buf)
+
+    def _run_loop(self, my_gen: int, stop_evt: threading.Event) -> None:
+        cv2 = self._cv2
+        np = self._np
+        rtsp_url = f"rtsp://{self.rtsp_host}:8554/spotcam_sd"
+        ff_cmd = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-rtsp_transport", "tcp",
+            "-fflags", "nobuffer", "-flags", "low_delay",
+            "-i", rtsp_url,
+            "-an",
+            "-vf", f"fps=2,scale={self.FRAME_W}:{self.FRAME_H}",
+            "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1",
+        ]
+        while not stop_evt.is_set():
+            with self.lock:
+                if self._gen != my_gen or not self.enabled:
+                    return
+                self.state = "searching"
+                self.last_error = ""
+
+            proc: Optional[subprocess.Popen] = None
+            try:
+                proc = subprocess.Popen(
+                    ff_cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    bufsize=self.FRAME_BYTES * 2,
+                )
+            except Exception as exc:
+                with self.lock:
+                    self.last_error = f"啟動影像擷取失敗: {exc}"
+                    self.state = "error"
+                stop_evt.wait(2.0)
+                continue
+
+            with self.lock:
+                if self._gen != my_gen or not self.enabled:
+                    self._terminate_ff(proc)
+                    return
+                self._ff_proc = proc
+
+            frame_cond = threading.Condition()
+            frame_slot = {"raw": None, "eof": False}
+
+            def _reader_thread() -> None:
+                assert proc.stdout is not None
+                try:
+                    while not stop_evt.is_set():
+                        raw = self._read_exact(proc.stdout, self.FRAME_BYTES, stop_evt)
+                        if raw is None or stop_evt.is_set():
+                            break
+                        with frame_cond:
+                            frame_slot["raw"] = raw
+                            frame_cond.notify()
+                finally:
+                    with frame_cond:
+                        frame_slot["eof"] = True
+                        frame_cond.notify()
+
+            rt = threading.Thread(target=_reader_thread, daemon=True)
+            rt.start()
+
+            try:
+                while not stop_evt.is_set():
+                    with frame_cond:
+                        if frame_slot["raw"] is None and not frame_slot["eof"]:
+                            frame_cond.wait(timeout=1.0)
+                        raw = frame_slot["raw"]
+                        frame_slot["raw"] = None
+                        eof = frame_slot["eof"]
+                    if stop_evt.is_set():
+                        break
+                    if raw is None:
+                        if eof:
+                            break
+                        continue
+                    frame = np.frombuffer(raw, dtype=np.uint8).reshape((self.FRAME_H, self.FRAME_W, 3))
+                    now = time.time()
+                    with self.lock:
+                        prev_gray = self._prev_gray
+                        allow_motion = (
+                            (now - self.last_move_time) >= 2.8
+                            and now >= self.manual_pause_until
+                            and prev_gray is not None
+                        )
+                    allow_ssd = (now - self._last_ssd_time) >= self.SSD_INTERVAL_SEC
+                    det, src = self.detect_frame(frame, prev_gray, allow_motion, allow_ssd=allow_ssd)
+                    move = self.process_detection(det, src, now)
+                    if move is None:
+                        try:
+                            g = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                            g = cv2.GaussianBlur(g, (5, 5), 0)
+                            with self.lock:
+                                self._prev_gray = g
+                        except Exception:
+                            pass
+                    else:
+                        cmd, angle = move
+                        if self.dry_run:
+                            print(f"[track] dry-run move {cmd} {angle}deg via {src}", flush=True)
+                        else:
+                            print(f"[track] move {cmd} {angle}deg via {src}", flush=True)
+                            ok, msg = self.ptz.move(cmd, angle)
+                            if not ok:
+                                print(f"[track] PTZ move failed: {msg}", flush=True)
+                                with self.lock:
+                                    self.last_error = f"雲台轉動失敗: {msg}"
+            finally:
+                with self.lock:
+                    if self._ff_proc is proc:
+                        self._ff_proc = None
+                self._terminate_ff(proc)
+                rt.join(timeout=1.0)
+
+            if not stop_evt.is_set():
+                stop_evt.wait(2.0)
+
+    def set_enabled(self, enabled: bool) -> Tuple[bool, dict]:
+        want = bool(enabled)
+        if not want:
+            self.stop()
+            return True, self.get_status()
+
+        if not self.ptz.enabled:
+            with self.lock:
+                self.last_error = "尚未設定雲台帳號，無法啟用自動追蹤"
+            return False, {**self.get_status(), "ok": False, "error": self.last_error}
+
+        ok, err = self._ensure_models()
+        if not ok:
+            with self.lock:
+                self.last_error = err
+            return False, {**self.get_status(), "ok": False, "error": err}
+
+        with self.lock:
+            if self.enabled and self._thread and self._thread.is_alive():
+                return True, self.get_status()
+            self._gen += 1
+            my_gen = self._gen
+            self._stop_evt = threading.Event()
+            stop_evt = self._stop_evt
+            self.enabled = True
+            self.state = "searching"
+            self.source = "none"
+            self.target = None
+            self.ema_x = None
+            self.ema_y = None
+            self.confirm_count = 0
+            self._prev_gray = None
+            self._last_motion_pt = None
+            self.last_error = ""
+            t = threading.Thread(target=self._run_loop, args=(my_gen, stop_evt), daemon=True)
+            self._thread = t
+            t.start()
+        print(f"[track] Auto-tracking enabled (dry_run={self.dry_run})", flush=True)
+        return True, self.get_status()
+
+    def toggle(self, enabled: Optional[bool] = None) -> Tuple[bool, dict]:
+        if enabled is None:
+            return self.set_enabled(not self.is_enabled())
+        return self.set_enabled(bool(enabled))
+
+    def stop(self) -> None:
+        with self.lock:
+            was_enabled = self.enabled
+            self._gen += 1
+            self.enabled = False
+            self.state = "off"
+            self.source = "none"
+            self.target = None
+            self.ema_x = None
+            self.ema_y = None
+            self.confirm_count = 0
+            self._prev_gray = None
+            self._last_motion_pt = None
+            stop_evt = self._stop_evt
+            proc = self._ff_proc
+            self._ff_proc = None
+            t = self._thread
+            self._thread = None
+        stop_evt.set()
+        self._terminate_ff(proc)
+        if t and t.is_alive() and threading.current_thread() is not t:
+            t.join(timeout=2.5)
+        if was_enabled:
+            print("[track] Auto-tracking stopped", flush=True)
+
+
 # MARK: - HTTP & WebSocket Reverse Proxy Server
 
 def parse_http_headers(raw: bytes) -> Tuple[str, str, Dict[str, str]]:
@@ -1374,6 +1924,7 @@ class WebGateway:
         geo: GeoIpResolver,
         ptz: SpotCamCloudPtz,
         audio: SpeakerAudioManager,
+        tracker: BabyTrackerManager,
     ):
         self.go2rtc_host = go2rtc_host
         self.go2rtc_port = go2rtc_port
@@ -1383,6 +1934,7 @@ class WebGateway:
         self.geo = geo
         self.ptz = ptz
         self.audio = audio
+        self.tracker = tracker
 
     async def proxy_raw(
         self,
@@ -1616,6 +2168,23 @@ class WebGateway:
                     res = await asyncio.to_thread(self.audio.set_volume, int(d.get("volume", 35)))
                     await send_json(writer, res)
                     return
+                if method == "GET" and path == "/internal/track/status":
+                    await send_json(writer, self.tracker.get_status())
+                    return
+                if method == "POST" and path == "/internal/track/toggle":
+                    try:
+                        d = json.loads(body.decode("utf-8") or "{}")
+                    except Exception:
+                        await send_json(writer, {"ok": False, "error": "Invalid JSON"}, 400, "Bad Request")
+                        return
+                    en = d["enabled"] if isinstance(d, dict) and "enabled" in d else None
+                    ok, res = await asyncio.to_thread(self.tracker.toggle, en)
+                    await send_json(writer, res, 200 if ok else 400, "OK" if ok else "Bad Request")
+                    return
+                if method == "POST" and path == "/internal/track/pause":
+                    self.tracker.notify_manual_ptz()
+                    await send_json(writer, {"ok": True})
+                    return
                 await send_json(writer, {"ok": False, "error": "Not found"}, 404, "Not Found")
                 return
 
@@ -1710,6 +2279,7 @@ class WebGateway:
                         "sn": self.ptz.sn,
                         "ptz_enabled": self.ptz.enabled,
                         "presets": self.ptz.presets,
+                        "track_enabled": self.tracker.is_enabled(),
                     },
                 )
                 return
@@ -1720,6 +2290,7 @@ class WebGateway:
                 except Exception:
                     await send_json(writer, {"ok": False, "error": "Invalid JSON"}, 400, "Bad Request")
                     return
+                self.tracker.notify_manual_ptz()
                 cmd = str(d.get("cmd", ""))
                 angle = int(d.get("angle", 1))
                 ok, msg = await asyncio.to_thread(self.ptz.move, cmd, angle)
@@ -1737,9 +2308,26 @@ class WebGateway:
                 except Exception:
                     await send_json(writer, {"ok": False, "error": "Invalid JSON"}, 400, "Bad Request")
                     return
+                self.tracker.notify_manual_ptz()
                 idx = int(d.get("index", 1))
                 ok, msg = await asyncio.to_thread(self.ptz.preset, idx)
                 await send_json(writer, {"ok": ok, "message": msg}, 200 if ok else 502, "OK" if ok else "Bad Gateway")
+                return
+
+            # --- Baby Auto-Track APIs ---
+            if method == "GET" and path == "/api/track/status":
+                await send_json(writer, self.tracker.get_status())
+                return
+
+            if method == "POST" and path == "/api/track/toggle":
+                try:
+                    d = json.loads(body.decode("utf-8") or "{}")
+                except Exception:
+                    await send_json(writer, {"ok": False, "error": "Invalid JSON"}, 400, "Bad Request")
+                    return
+                en = d["enabled"] if isinstance(d, dict) and "enabled" in d else None
+                ok, res = await asyncio.to_thread(self.tracker.toggle, en)
+                await send_json(writer, res, 200 if ok else 400, "OK" if ok else "Bad Request")
                 return
 
             # --- Camera Speaker / Music / Lullaby APIs (LAN OWSP Talkback) ---
@@ -1830,16 +2418,19 @@ async def run_server(args: argparse.Namespace) -> None:
     geo = GeoIpResolver()
     ptz = SpotCamCloudPtz(Path(args.config), Path(args.cloud_auth))
     audio = SpeakerAudioManager(Path(__file__).resolve().parent, Path(args.config))
+    tracker = BabyTrackerManager(Path(__file__).resolve().parent, g_host, ptz, dry_run=args.track_dry_run)
     atexit.register(audio.stop)
+    atexit.register(tracker.stop)
 
     def _on_term(signum, _frame):
+        tracker.stop()
         audio.stop()
         sys.exit(0)
 
     signal.signal(signal.SIGTERM, _on_term)
 
     web_dir = Path(__file__).resolve().parent / "web"
-    gw = WebGateway(g_host, int(g_port_s), web_dir, devices, pairing, geo, ptz, audio)
+    gw = WebGateway(g_host, int(g_port_s), web_dir, devices, pairing, geo, ptz, audio, tracker)
 
     server = await asyncio.start_server(gw.handle_client, args.host, args.port, limit=131072)
     addrs = ", ".join(str(s.getsockname()) for s in server.sockets)
@@ -1848,6 +2439,7 @@ async def run_server(args: argparse.Namespace) -> None:
         async with server:
             await server.serve_forever()
     finally:
+        tracker.stop()
         audio.stop()
 
 
@@ -1861,6 +2453,7 @@ def main() -> None:
     parser.add_argument("--config", default=str(root_dir / "config.json"))
     parser.add_argument("--cloud-auth", default=str(root_dir / "cloud_auth.json"))
     parser.add_argument("--devices-file", default=str(base_dir / "approved_devices.json"))
+    parser.add_argument("--track-dry-run", action="store_true", help="Log auto-track PTZ commands without moving camera")
     args = parser.parse_args()
     try:
         asyncio.run(run_server(args))

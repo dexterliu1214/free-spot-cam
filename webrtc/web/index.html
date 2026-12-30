@@ -54,6 +54,18 @@
   #musicToggle .mdot{position:absolute;top:5px;right:5px;width:7px;height:7px;border-radius:50%;
                      background:#22c55e;box-shadow:0 0 8px #22c55e;display:none}
   #musicToggle.playing .mdot{display:block}
+  #trackToggle{position:relative}
+  #trackToggle.tracking{background:rgba(34,197,94,.26);color:#86efac}
+  #trackToggle .tdot{position:absolute;top:5px;right:5px;width:7px;height:7px;border-radius:50%;
+                     background:#22c55e;box-shadow:0 0 8px #22c55e;display:none}
+  #trackToggle.tracking .tdot{display:block}
+  #trackBadge{background:rgba(34,197,94,.22);color:#86efac;border:1px solid rgba(74,222,128,.35)}
+  #trackBox{position:absolute;pointer-events:none;z-index:4;display:none;
+            border:2px solid rgba(74,222,128,.82);border-radius:10px;
+            box-shadow:0 0 12px rgba(34,197,94,.35)}
+  #trackBoxTag{position:absolute;top:-20px;left:-1px;font-size:10px;font-weight:700;
+               padding:1px 6px;border-radius:6px;background:rgba(22,163,74,.9);color:#f0fdf4;
+               white-space:nowrap}
   #musicPanel{position:absolute;bottom:max(72px,calc(env(safe-area-inset-bottom) + 56px));left:50%;
               transform:translateX(-50%);width:min(340px,calc(100vw - 24px));max-height:72vh;
               display:none;flex-direction:column;gap:10px;padding:14px;border-radius:20px;z-index:15}
@@ -114,11 +126,13 @@
 <body>
 <div id="stage">
   <video id="video" playsinline autoplay muted></video>
+  <div id="trackBox"><span id="trackBoxTag"></span></div>
 
   <div id="topLeft" class="pill">
     <span id="dot" class="dot"></span>
     <span id="statusText">連線中…</span>
     <span id="modeBadge" class="badge">AUTO</span>
+    <span id="trackBadge" class="badge" style="display:none"></span>
   </div>
 
   <div id="topRight" class="pill">
@@ -144,6 +158,13 @@
       </div>
     </div>
     <button id="ptzToggle" class="ico" style="display:none" title="雲台控制">PTZ</button>
+    <button id="trackToggle" class="ico" style="display:none" title="自動追蹤嬰兒" aria-label="自動追蹤嬰兒">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2"/>
+        <circle cx="12" cy="12" r="3"/>
+      </svg>
+      <span class="tdot"></span>
+    </button>
     <button id="musicToggle" class="ico" title="音樂／搖籃曲" aria-label="音樂與搖籃曲">🎵<span class="mdot"></span></button>
     <div class="zoom-grp" aria-label="畫面縮放">
       <button id="zoomOutBtn" class="zbtn" title="縮小" disabled>−</button>
@@ -642,11 +663,149 @@ async function loadInfo() {
     const d = await r.json();
     if (d.ptz_enabled) {
       ptzToggle.style.display = 'flex';
+      trackToggle.style.display = 'flex';
       if (d.presets && d.presets['1']) document.getElementById('p1Btn').textContent = d.presets['1'];
       if (d.presets && d.presets['2']) document.getElementById('p2Btn').textContent = d.presets['2'];
     }
+    if (typeof d.track_enabled === 'boolean') {
+      trackState.enabled = d.track_enabled;
+      renderTrackUI();
+    }
   } catch (_) {}
 }
+
+// Baby Auto-Tracking Control (synced with Pi gateway)
+const trackToggle = document.getElementById('trackToggle');
+const trackBadge = document.getElementById('trackBadge');
+const trackBox = document.getElementById('trackBox');
+const trackBoxTag = document.getElementById('trackBoxTag');
+
+let trackState = {
+  enabled: false,
+  state: 'off',
+  source: 'none',
+  target: null,
+  models_ready: false,
+  error: ''
+};
+let trackBusy = false;
+let trackPollTimer = null;
+
+function trackStateLabel(st) {
+  if (trackBusy) return '啟動中';
+  if (st === 'locked') return '已鎖定';
+  if (st === 'moving') return '轉動中';
+  if (st === 'cooldown') return '穩定中';
+  if (st === 'paused') return '暫停中';
+  if (st === 'tracking') return '追蹤中';
+  if (st === 'error') return '異常';
+  return '搜尋中';
+}
+
+function trackSourceLabel(src) {
+  if (src === 'face') return '人臉';
+  if (src === 'person') return '人形';
+  if (src === 'motion') return '動態';
+  return '目標';
+}
+
+function updateTrackBox() {
+  if (!trackState.enabled || !trackState.target) {
+    trackBox.style.display = 'none';
+    return;
+  }
+  const t = trackState.target;
+  const {sw, sh, dispW, dispH} = getVideoDisplaySize();
+  const baseLeft = (sw - dispW) / 2;
+  const baseTop = (sh - dispH) / 2;
+  const mapX = (nx) => {
+    const ux = baseLeft + nx * dispW;
+    return sw / 2 + (ux - sw / 2) * zoomScale + panX;
+  };
+  const mapY = (ny) => {
+    const uy = baseTop + ny * dispH;
+    return sh / 2 + (uy - sh / 2) * zoomScale + panY;
+  };
+  const x1 = mapX(t.x);
+  const y1 = mapY(t.y);
+  const x2 = mapX(t.x + t.w);
+  const y2 = mapY(t.y + t.h);
+  const bx = Math.max(0, x1);
+  const by = Math.max(0, y1);
+  const bw = Math.min(sw, x2) - bx;
+  const bh = Math.min(sh, y2) - by;
+  if (bw < 8 || bh < 8) {
+    trackBox.style.display = 'none';
+    return;
+  }
+  trackBox.style.left = `${bx.toFixed(1)}px`;
+  trackBox.style.top = `${by.toFixed(1)}px`;
+  trackBox.style.width = `${bw.toFixed(1)}px`;
+  trackBox.style.height = `${bh.toFixed(1)}px`;
+  trackBoxTag.textContent = trackSourceLabel(trackState.source);
+  trackBox.style.display = 'block';
+}
+
+function renderTrackUI() {
+  trackToggle.classList.toggle('tracking', !!trackState.enabled);
+  trackToggle.classList.toggle('active', !!trackState.enabled);
+  if (trackState.enabled) {
+    trackBadge.style.display = 'inline-block';
+    trackBadge.textContent = trackStateLabel(trackState.state);
+  } else {
+    trackBadge.style.display = 'none';
+  }
+  updateTrackBox();
+}
+
+function scheduleTrackPoll() {
+  clearTimeout(trackPollTimer);
+  const ms = trackState.enabled ? 1200 : 5000;
+  trackPollTimer = setTimeout(loadTrackStatus, ms);
+}
+
+async function loadTrackStatus() {
+  try {
+    const r = await fetch('/api/track/status');
+    if (r.status === 401) return;
+    const d = await r.json().catch(() => ({}));
+    if (d.ok) {
+      trackState = d;
+      if (d.ptz_enabled) trackToggle.style.display = 'flex';
+      renderTrackUI();
+    }
+  } catch (_) {
+  } finally {
+    scheduleTrackPoll();
+  }
+}
+
+trackToggle.addEventListener('click', async () => {
+  if (trackBusy) return;
+  const next = !trackState.enabled;
+  trackBusy = true;
+  renderTrackUI();
+  try {
+    const r = await fetch('/api/track/toggle', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({enabled: next})
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!d.ok) {
+      toast('追蹤失敗：' + (d.error || r.status));
+    } else {
+      trackState = d;
+      toast(d.enabled ? '已開啟自動追蹤' : '已關閉自動追蹤');
+    }
+  } catch (e) {
+    toast('追蹤切換失敗');
+  } finally {
+    trackBusy = false;
+    renderTrackUI();
+    scheduleTrackPoll();
+  }
+});
 
 // Music / Lullaby / White Noise Speaker Control (LAN OWSP Talkback)
 const musicToggle = document.getElementById('musicToggle');
@@ -1075,6 +1234,7 @@ function applyZoom() {
   zoomResetBtn.classList.toggle('active', zoomScale > 1.01);
   zoomOutBtn.disabled = (zoomScale <= ZOOM_MIN + 0.01);
   zoomInBtn.disabled = (zoomScale >= ZOOM_MAX - 0.01);
+  updateTrackBox();
 }
 
 function zoomAtPoint(newScale, clientX, clientY) {
@@ -1178,6 +1338,7 @@ applyZoom();
 updateVolUI();
 loadInfo();
 loadAudioStatus();
+loadTrackStatus();
 connectStream();
 </script>
 </body>
