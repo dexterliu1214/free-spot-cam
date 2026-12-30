@@ -2718,7 +2718,7 @@ private:
             return;
         }
         std::string body = std::string("{\"enabled\":") + (c.enable ? "true" : "false") + "}";
-        std::string resp = local_http_request(port_, "POST", "/internal/track/toggle", body, 6);
+        std::string resp = local_http_request(port_, "POST", "/internal/track/toggle", body, 12);
         TrackState next;
         if (parse_track_state(resp, next)) {
             {

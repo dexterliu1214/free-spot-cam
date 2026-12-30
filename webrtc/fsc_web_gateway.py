@@ -1125,29 +1125,33 @@ class SpeakerAudioManager:
         return True, self.get_status()
 
 
-# MARK: - Baby Auto-Tracking Manager (OpenCV DNN YuNet + MobileNet-SSD + Motion)
+# MARK: - Baby Auto-Tracking Manager (isolated OpenCV worker subprocess)
 
 class BabyTrackerManager:
     FRAME_W = 320
     FRAME_H = 180
-    FRAME_BYTES = 320 * 180 * 3
     DEADZONE_X = 0.18
     DEADZONE_Y = 0.18
     MOVE_COOLDOWN_SEC = 2.4
     MANUAL_PAUSE_SEC = 8.0
     TARGET_LOST_SEC = 4.0
-    SSD_INTERVAL_SEC = 1.8
     CONFIRM_FRAMES = 2
     EMA_ALPHA = 0.55
 
     def __init__(self, base_dir: Path, rtsp_host: str, ptz: SpotCamCloudPtz, dry_run: bool = False):
         self.base_dir = base_dir
         self.models_dir = base_dir / "models"
+        self._worker_script = base_dir / "fsc_tracker_worker.py"
         self.rtsp_host = rtsp_host
         self.ptz = ptz
         self.dry_run = bool(dry_run)
 
         self.lock = threading.Lock()
+        self._stdin_lock = threading.Lock()
+        self._cv2_spec_ok = (
+            importlib.util.find_spec("cv2") is not None
+            and importlib.util.find_spec("numpy") is not None
+        )
         self.enabled = False
         self.state = "off"
         self.source = "none"
@@ -1162,20 +1166,11 @@ class BabyTrackerManager:
         self.ema_x: Optional[float] = None
         self.ema_y: Optional[float] = None
         self.confirm_count = 0
-        self._last_ssd_time = 0.0
-        self._prev_gray = None
-        self._last_motion_pt: Optional[Tuple[float, float]] = None
-
-        self._cv2 = None
-        self._np = None
-        self._face_det = None
-        self._person_net = None
-        self._models_loaded = False
-        self.models_ready = False
+        self.models_ready = self._check_models_available()
 
         self._stop_evt = threading.Event()
         self._thread: Optional[threading.Thread] = None
-        self._ff_proc: Optional[subprocess.Popen] = None
+        self._worker_proc: Optional[subprocess.Popen] = None
         self._gen = 0
 
     def _model_paths(self) -> Tuple[Path, Path, Path]:
@@ -1186,68 +1181,50 @@ class BabyTrackerManager:
         )
 
     def _check_models_available(self) -> bool:
-        if self._models_loaded:
-            return self.models_ready
-        if importlib.util.find_spec("cv2") is None or importlib.util.find_spec("numpy") is None:
+        if not self._cv2_spec_ok or not self._worker_script.is_file():
             return False
         face_p, proto_p, caffe_p = self._model_paths()
         return face_p.is_file() or (proto_p.is_file() and caffe_p.is_file())
-
-    def _ensure_models(self) -> Tuple[bool, str]:
-        if self._models_loaded:
-            return True, ""
-        try:
-            import cv2
-            import numpy as np
-        except Exception as exc:
-            return False, f"未安裝 OpenCV ({exc})"
-
-        try:
-            cv2.setNumThreads(2)
-        except Exception:
-            pass
-        self._cv2 = cv2
-        self._np = np
-        face_p, proto_p, caffe_p = self._model_paths()
-
-        face_det = None
-        if face_p.is_file() and hasattr(cv2, "FaceDetectorYN"):
-            try:
-                face_det = cv2.FaceDetectorYN.create(
-                    str(face_p), "", (self.FRAME_W, self.FRAME_H), 0.55, 0.3, 5
-                )
-            except Exception as exc:
-                print(f"[track] YuNet load failed: {exc}", flush=True)
-
-        person_net = None
-        if proto_p.is_file() and caffe_p.is_file():
-            try:
-                person_net = cv2.dnn.readNetFromCaffe(str(proto_p), str(caffe_p))
-            except Exception as exc:
-                print(f"[track] MobileNet-SSD load failed: {exc}", flush=True)
-
-        self._face_det = face_det
-        self._person_net = person_net
-        self._models_loaded = True
-        self.models_ready = bool(face_det or person_net)
-        print(
-            f"[track] OpenCV {cv2.__version__} ready (yunet={bool(face_det)}, ssd={bool(person_net)})",
-            flush=True,
-        )
-        return True, ""
 
     def is_enabled(self) -> bool:
         with self.lock:
             return self.enabled
 
+    def _send_worker_cmd(self, proc: Optional[subprocess.Popen], obj: dict) -> None:
+        if not proc or proc.poll() is not None or not proc.stdin:
+            return
+        with self._stdin_lock:
+            try:
+                proc.stdin.write(json.dumps(obj) + "\n")
+                proc.stdin.flush()
+            except Exception:
+                pass
+
+    def _terminate_proc(self, proc: Optional[subprocess.Popen]) -> None:
+        if not proc or proc.poll() is not None:
+            return
+        self._send_worker_cmd(proc, {"cmd": "stop"})
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
+
     def notify_manual_ptz(self) -> None:
         with self.lock:
             self.manual_pause_until = time.time() + self.MANUAL_PAUSE_SEC
             self.confirm_count = 0
-            self._prev_gray = None
-            self._last_motion_pt = None
             if self.enabled:
                 self.state = "paused"
+            proc = self._worker_proc
+        self._send_worker_cmd(proc, {"cmd": "reset_motion"})
 
     def get_status(self) -> dict:
         now = time.time()
@@ -1268,144 +1245,6 @@ class BabyTrackerManager:
                 "dry_run": self.dry_run,
                 "error": self.last_error,
             }
-
-    def _terminate_ff(self, proc: Optional[subprocess.Popen]) -> None:
-        if not proc or proc.poll() is not None:
-            return
-        try:
-            proc.terminate()
-        except OSError:
-            pass
-        try:
-            proc.wait(timeout=1.5)
-        except subprocess.TimeoutExpired:
-            try:
-                proc.kill()
-                proc.wait(timeout=1.0)
-            except Exception:
-                pass
-
-    def _pick_candidate(self, cands: List[Tuple[float, dict]]) -> Optional[dict]:
-        if not cands:
-            return None
-        with self.lock:
-            ref_x = self.ema_x
-            ref_y = self.ema_y
-            recent = (self.last_seen_time > 0 and (time.time() - self.last_seen_time) < self.TARGET_LOST_SEC)
-        if recent and ref_x is not None and ref_y is not None and len(cands) > 1:
-            cands.sort(key=lambda item: (item[1]["cx"] - ref_x) ** 2 + (item[1]["cy"] - ref_y) ** 2)
-            return cands[0][1]
-        cands.sort(key=lambda item: item[0], reverse=True)
-        return cands[0][1]
-
-    def detect_frame(self, frame_bgr, prev_gray, allow_motion: bool, allow_ssd: bool = True) -> Tuple[Optional[dict], str]:
-        if self._cv2 is None or self._np is None:
-            ok, _ = self._ensure_models()
-            if not ok:
-                return None, "none"
-        cv2 = self._cv2
-        np = self._np
-        h, w = frame_bgr.shape[:2]
-
-        # 1. YuNet face detector (fast, handles wrapped/sleeping baby facing camera)
-        if self._face_det is not None:
-            try:
-                self._face_det.setInputSize((w, h))
-                _, faces = self._face_det.detect(frame_bgr)
-                if faces is not None and len(faces) > 0:
-                    cands: List[Tuple[float, dict]] = []
-                    for f in faces:
-                        fx, fy, fw, fh = float(f[0]), float(f[1]), float(f[2]), float(f[3])
-                        score = float(f[14]) if len(f) > 14 else 0.6
-                        nx = max(0.0, min(1.0, fx / w))
-                        ny = max(0.0, min(1.0, fy / h))
-                        nw = max(0.0, min(1.0 - nx, fw / w))
-                        nh = max(0.0, min(1.0 - ny, fh / h))
-                        if nw * nh >= 0.002:
-                            cands.append((score, {
-                                "x": nx, "y": ny, "w": nw, "h": nh,
-                                "cx": nx + 0.5 * nw, "cy": ny + 0.5 * nh,
-                            }))
-                    best = self._pick_candidate(cands)
-                    if best:
-                        self._last_motion_pt = None
-                        return best, "face"
-            except Exception as exc:
-                print(f"[track] YuNet infer error: {exc}", flush=True)
-
-        # 2. MobileNet-SSD person detector (class 15, works when facing away/crawling)
-        if allow_ssd and self._person_net is not None:
-            self._last_ssd_time = time.time()
-            try:
-                blob = cv2.dnn.blobFromImage(frame_bgr, 0.007843, (300, 300), 127.5)
-                self._person_net.setInput(blob)
-                dets = self._person_net.forward()
-                cands = []
-                for i in range(dets.shape[2]):
-                    cls_id = int(dets[0, 0, i, 1])
-                    conf = float(dets[0, 0, i, 2])
-                    if cls_id != 15 or conf < 0.42:
-                        continue
-                    x1 = max(0.0, min(1.0, float(dets[0, 0, i, 3])))
-                    y1 = max(0.0, min(1.0, float(dets[0, 0, i, 4])))
-                    x2 = max(0.0, min(1.0, float(dets[0, 0, i, 5])))
-                    y2 = max(0.0, min(1.0, float(dets[0, 0, i, 6])))
-                    nw = x2 - x1
-                    nh = y2 - y1
-                    area = nw * nh
-                    if area < 0.008 or area > 0.85:
-                        continue
-                    cands.append((conf, {
-                        "x": x1, "y": y1, "w": nw, "h": nh,
-                        "cx": x1 + 0.5 * nw, "cy": y1 + 0.42 * nh,
-                    }))
-                best = self._pick_candidate(cands)
-                if best:
-                    self._last_motion_pt = None
-                    return best, "person"
-            except Exception as exc:
-                print(f"[track] SSD infer error: {exc}", flush=True)
-
-        # 3. Stationary motion centroid fallback (useful for IR night vision)
-        if allow_motion and prev_gray is not None:
-            try:
-                gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
-                gray = cv2.GaussianBlur(gray, (5, 5), 0)
-                diff = cv2.absdiff(prev_gray, gray)
-                _, thresh = cv2.threshold(diff, 24, 255, cv2.THRESH_BINARY)
-                kernel = np.ones((7, 7), np.uint8)
-                thresh = cv2.dilate(thresh, kernel, iterations=2)
-                contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                frame_area = float(w * h)
-                best_cnt = None
-                best_area = 0.0
-                for cnt in contours:
-                    area = cv2.contourArea(cnt)
-                    frac = area / frame_area
-                    if 0.012 <= frac <= 0.45 and area > best_area:
-                        best_area = area
-                        best_cnt = cnt
-                if best_cnt is not None:
-                    rx, ry, rw, rh = cv2.boundingRect(best_cnt)
-                    nx, ny, nw, nh = rx / w, ry / h, rw / w, rh / h
-                    cx, cy = nx + 0.5 * nw, ny + 0.5 * nh
-                    prev_pt = self._last_motion_pt
-                    self._last_motion_pt = (cx, cy)
-                    if prev_pt is not None:
-                        dist = math.hypot(cx - prev_pt[0], cy - prev_pt[1])
-                        if dist <= 0.15:
-                            return {
-                                "x": nx, "y": ny, "w": nw, "h": nh,
-                                "cx": cx, "cy": cy,
-                            }, "motion"
-                else:
-                    self._last_motion_pt = None
-            except Exception as exc:
-                print(f"[track] Motion fallback error: {exc}", flush=True)
-        else:
-            self._last_motion_pt = None
-
-        return None, "none"
 
     def process_detection(self, det: Optional[dict], source: str, now: float) -> Optional[Tuple[str, int]]:
         with self.lock:
@@ -1469,139 +1308,100 @@ class BabyTrackerManager:
             self.last_move_time = now
             self.last_move = f"{cmd} {angle}"
             self.moves_count += 1
-            self._prev_gray = None
-            self._last_motion_pt = None
             return cmd, angle
 
-    @staticmethod
-    def _read_exact(stream, nbytes: int, stop_evt: threading.Event) -> Optional[bytes]:
-        buf = bytearray()
-        while len(buf) < nbytes and not stop_evt.is_set():
-            chunk = stream.read(nbytes - len(buf))
-            if not chunk:
-                return None
-            buf.extend(chunk)
-        if len(buf) < nbytes:
-            return None
-        return bytes(buf)
-
-    def _run_loop(self, my_gen: int, stop_evt: threading.Event) -> None:
-        cv2 = self._cv2
-        np = self._np
-        rtsp_url = f"rtsp://{self.rtsp_host}:8554/spotcam_sd"
-        ff_cmd = [
-            "ffmpeg", "-hide_banner", "-loglevel", "error",
-            "-rtsp_transport", "tcp",
-            "-fflags", "nobuffer", "-flags", "low_delay",
-            "-i", rtsp_url,
-            "-an",
-            "-vf", f"fps=2,scale={self.FRAME_W}:{self.FRAME_H}",
-            "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1",
+    def _watch_worker(self, my_gen: int, stop_evt: threading.Event) -> None:
+        cmd = [
+            sys.executable, "-u", str(self._worker_script),
+            "--rtsp", f"rtsp://{self.rtsp_host}:8554/spotcam_sd",
+            "--models-dir", str(self.models_dir),
         ]
-        while not stop_evt.is_set():
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+            )
+        except Exception as exc:
             with self.lock:
-                if self._gen != my_gen or not self.enabled:
-                    return
-                self.state = "searching"
-                self.last_error = ""
-
-            proc: Optional[subprocess.Popen] = None
-            try:
-                proc = subprocess.Popen(
-                    ff_cmd,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    bufsize=self.FRAME_BYTES * 2,
-                )
-            except Exception as exc:
-                with self.lock:
-                    self.last_error = f"啟動影像擷取失敗: {exc}"
+                if self._gen == my_gen:
+                    self.enabled = False
                     self.state = "error"
-                stop_evt.wait(2.0)
-                continue
+                    self.last_error = f"啟動追蹤程式失敗: {exc}"
+            return
 
-            with self.lock:
-                if self._gen != my_gen or not self.enabled:
-                    self._terminate_ff(proc)
-                    return
-                self._ff_proc = proc
+        abort_proc = False
+        with self.lock:
+            if self._gen != my_gen or not self.enabled or stop_evt.is_set():
+                abort_proc = True
+            else:
+                self._worker_proc = proc
+        if abort_proc:
+            self._terminate_proc(proc)
+            return
 
-            frame_cond = threading.Condition()
-            frame_slot = {"raw": None, "eof": False}
-
-            def _reader_thread() -> None:
-                assert proc.stdout is not None
+        try:
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                if stop_evt.is_set():
+                    break
+                line = raw_line.strip()
+                if not line:
+                    continue
                 try:
-                    while not stop_evt.is_set():
-                        raw = self._read_exact(proc.stdout, self.FRAME_BYTES, stop_evt)
-                        if raw is None or stop_evt.is_set():
-                            break
-                        with frame_cond:
-                            frame_slot["raw"] = raw
-                            frame_cond.notify()
-                finally:
-                    with frame_cond:
-                        frame_slot["eof"] = True
-                        frame_cond.notify()
-
-            rt = threading.Thread(target=_reader_thread, daemon=True)
-            rt.start()
-
-            try:
-                while not stop_evt.is_set():
-                    with frame_cond:
-                        if frame_slot["raw"] is None and not frame_slot["eof"]:
-                            frame_cond.wait(timeout=1.0)
-                        raw = frame_slot["raw"]
-                        frame_slot["raw"] = None
-                        eof = frame_slot["eof"]
-                    if stop_evt.is_set():
-                        break
-                    if raw is None:
-                        if eof:
-                            break
-                        continue
-                    frame = np.frombuffer(raw, dtype=np.uint8).reshape((self.FRAME_H, self.FRAME_W, 3))
-                    now = time.time()
+                    msg = json.loads(line)
+                except Exception:
+                    continue
+                mtype = msg.get("type")
+                if mtype == "ready":
                     with self.lock:
-                        prev_gray = self._prev_gray
-                        allow_motion = (
-                            (now - self.last_move_time) >= 2.8
-                            and now >= self.manual_pause_until
-                            and prev_gray is not None
-                        )
-                    allow_ssd = (now - self._last_ssd_time) >= self.SSD_INTERVAL_SEC
-                    det, src = self.detect_frame(frame, prev_gray, allow_motion, allow_ssd=allow_ssd)
-                    move = self.process_detection(det, src, now)
-                    if move is None:
-                        try:
-                            g = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                            g = cv2.GaussianBlur(g, (5, 5), 0)
-                            with self.lock:
-                                self._prev_gray = g
-                        except Exception:
-                            pass
-                    else:
-                        cmd, angle = move
+                        if self._gen != my_gen or not self.enabled:
+                            break
+                        self.models_ready = bool(msg.get("yunet") or msg.get("ssd"))
+                        self.state = "searching"
+                    print(
+                        f"[track] Worker ready (OpenCV {msg.get('cv2', '?')}, "
+                        f"yunet={bool(msg.get('yunet'))}, ssd={bool(msg.get('ssd'))})",
+                        flush=True,
+                    )
+                elif mtype == "error":
+                    err_msg = str(msg.get("error") or "追蹤程式錯誤")
+                    print(f"[track] Worker error: {err_msg}", flush=True)
+                    with self.lock:
+                        if self._gen == my_gen:
+                            self.enabled = False
+                            self.state = "error"
+                            self.last_error = err_msg
+                    break
+                elif mtype == "log":
+                    print(f"[track] {msg.get('message', '')}", flush=True)
+                elif mtype == "det":
+                    move = self.process_detection(msg.get("det"), str(msg.get("source") or "none"), time.time())
+                    if move is not None:
+                        self._send_worker_cmd(proc, {"cmd": "reset_motion"})
+                        mv_cmd, angle = move
+                        src = str(msg.get("source") or "none")
                         if self.dry_run:
-                            print(f"[track] dry-run move {cmd} {angle}deg via {src}", flush=True)
+                            print(f"[track] dry-run move {mv_cmd} {angle}deg via {src}", flush=True)
                         else:
-                            print(f"[track] move {cmd} {angle}deg via {src}", flush=True)
-                            ok, msg = self.ptz.move(cmd, angle)
+                            print(f"[track] move {mv_cmd} {angle}deg via {src}", flush=True)
+                            ok, err = self.ptz.move(mv_cmd, angle)
                             if not ok:
-                                print(f"[track] PTZ move failed: {msg}", flush=True)
+                                print(f"[track] PTZ move failed: {err}", flush=True)
                                 with self.lock:
-                                    self.last_error = f"雲台轉動失敗: {msg}"
-            finally:
-                with self.lock:
-                    if self._ff_proc is proc:
-                        self._ff_proc = None
-                self._terminate_ff(proc)
-                rt.join(timeout=1.0)
-
-            if not stop_evt.is_set():
-                stop_evt.wait(2.0)
+                                    self.last_error = f"雲台轉動失敗: {err}"
+        finally:
+            with self.lock:
+                if self._worker_proc is proc:
+                    self._worker_proc = None
+                if self._gen == my_gen and self.enabled and not stop_evt.is_set():
+                    self.enabled = False
+                    if self.state != "error":
+                        self.state = "off"
+            self._terminate_proc(proc)
 
     def set_enabled(self, enabled: bool) -> Tuple[bool, dict]:
         want = bool(enabled)
@@ -1614,33 +1414,38 @@ class BabyTrackerManager:
                 self.last_error = "尚未設定雲台帳號，無法啟用自動追蹤"
             return False, {**self.get_status(), "ok": False, "error": self.last_error}
 
-        ok, err = self._ensure_models()
-        if not ok:
+        if not self._worker_script.is_file():
             with self.lock:
-                self.last_error = err
-            return False, {**self.get_status(), "ok": False, "error": err}
+                self.last_error = "找不到追蹤程式 fsc_tracker_worker.py"
+            return False, {**self.get_status(), "ok": False, "error": self.last_error}
 
+        if not self._cv2_spec_ok:
+            with self.lock:
+                self.last_error = "未安裝 OpenCV"
+            return False, {**self.get_status(), "ok": False, "error": "未安裝 OpenCV"}
+
+        already_running = False
         with self.lock:
             if self.enabled and self._thread and self._thread.is_alive():
-                return True, self.get_status()
-            self._gen += 1
-            my_gen = self._gen
-            self._stop_evt = threading.Event()
-            stop_evt = self._stop_evt
-            self.enabled = True
-            self.state = "searching"
-            self.source = "none"
-            self.target = None
-            self.ema_x = None
-            self.ema_y = None
-            self.confirm_count = 0
-            self._prev_gray = None
-            self._last_motion_pt = None
-            self.last_error = ""
-            t = threading.Thread(target=self._run_loop, args=(my_gen, stop_evt), daemon=True)
-            self._thread = t
-            t.start()
-        print(f"[track] Auto-tracking enabled (dry_run={self.dry_run})", flush=True)
+                already_running = True
+            else:
+                self._gen += 1
+                my_gen = self._gen
+                self._stop_evt = threading.Event()
+                stop_evt = self._stop_evt
+                self.enabled = True
+                self.state = "starting"
+                self.source = "none"
+                self.target = None
+                self.ema_x = None
+                self.ema_y = None
+                self.confirm_count = 0
+                self.last_error = ""
+                t = threading.Thread(target=self._watch_worker, args=(my_gen, stop_evt), daemon=True)
+                self._thread = t
+                t.start()
+        if not already_running:
+            print(f"[track] Auto-tracking enabled (dry_run={self.dry_run})", flush=True)
         return True, self.get_status()
 
     def toggle(self, enabled: Optional[bool] = None) -> Tuple[bool, dict]:
@@ -1659,15 +1464,13 @@ class BabyTrackerManager:
             self.ema_x = None
             self.ema_y = None
             self.confirm_count = 0
-            self._prev_gray = None
-            self._last_motion_pt = None
             stop_evt = self._stop_evt
-            proc = self._ff_proc
-            self._ff_proc = None
+            proc = self._worker_proc
+            self._worker_proc = None
             t = self._thread
             self._thread = None
         stop_evt.set()
-        self._terminate_ff(proc)
+        self._terminate_proc(proc)
         if t and t.is_alive() and threading.current_thread() is not t:
             t.join(timeout=2.5)
         if was_enabled:
