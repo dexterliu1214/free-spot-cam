@@ -1133,12 +1133,14 @@ class BabyTrackerManager:
     DEADZONE_X = 0.11
     DEADZONE_Y = 0.12
     MOVE_COOLDOWN_SEC = 1.1
+    MOTOR_SETTLE_SEC = 1.2
     MANUAL_PAUSE_SEC = 8.0
     TARGET_LOST_SEC = 2.5
     CONFIRM_FRAMES = 1
     EMA_ALPHA = 0.78
     SWEEP_TRIGGER_SEC = 5.0
-    SWEEP_DWELL_SEC = 2.0
+    SWEEP_DWELL_SEC = 2.4
+    AI_REARM_LOCK_SEC = 3.0
 
     def __init__(self, base_dir: Path, rtsp_host: str, ptz: SpotCamCloudPtz, dry_run: bool = False):
         self.base_dir = base_dir
@@ -1168,6 +1170,9 @@ class BabyTrackerManager:
         self.ema_x: Optional[float] = None
         self.ema_y: Optional[float] = None
         self.confirm_count = 0
+        self.person_streak = 0
+        self.ai_streak_start = 0.0
+        self.settle_until = 0.0
         self.started_at = 0.0
         self.last_known_dx = 0.0
         self.sweep_active = False
@@ -1176,6 +1181,7 @@ class BabyTrackerManager:
         self.sweep_idx = 0
         self.sweep_next_at = 0.0
         self._last_move_was_sweep = False
+        self._last_sweep_completed = False
         self.models_ready = self._check_models_available()
 
         self._stop_evt = threading.Event()
@@ -1283,6 +1289,37 @@ class BabyTrackerManager:
     def process_detection(self, det: Optional[dict], source: str, now: float) -> Optional[Tuple[str, int]]:
         with self.lock:
             self._last_move_was_sweep = False
+            self._last_sweep_completed = False
+
+            # Motor-settle gate: ignore mid-rotation blurred frames completely.
+            if now < self.settle_until:
+                if self.sweep_active:
+                    self.state = "sweeping"
+                elif now < self.manual_pause_until:
+                    self.state = "paused"
+                else:
+                    self.state = "cooldown"
+                return None
+
+            # Track consecutive person detections for medium-confidence confirmation.
+            confirmed_ai = False
+            if det is not None and source == "face":
+                self.person_streak = 0
+                confirmed_ai = True
+            elif det is not None and source == "person":
+                self.person_streak += 1
+                conf = float(det.get("conf", 0.0))
+                if conf >= 0.72 or self.person_streak >= 2:
+                    confirmed_ai = True
+                else:
+                    # Single medium-confidence person frame: wait for 2nd consecutive frame.
+                    if self.sweep_active:
+                        self.state = "sweeping"
+                    return None
+            else:
+                self.person_streak = 0
+
+            # Motion NEVER cancels a sweep and NEVER re-arms sweep_done_for_loss.
             if self.sweep_active and det is not None and source == "motion":
                 det = None
 
@@ -1293,6 +1330,7 @@ class BabyTrackerManager:
                     self.ema_x = None
                     self.ema_y = None
                     self.confirm_count = 0
+                    self.ai_streak_start = 0.0
                 if now < self.manual_pause_until:
                     self.sweep_active = False
                     self.sweep_plan = []
@@ -1323,24 +1361,30 @@ class BabyTrackerManager:
                     self.sweep_plan = []
                     self.sweep_idx = 0
                     self.state = "searching"
+                    self._last_sweep_completed = True
                     return None
 
                 cmd, angle = self.sweep_plan[self.sweep_idx]
                 self.sweep_idx += 1
-                dwell = 1.3 if angle >= 45 else self.SWEEP_DWELL_SEC
+                dwell = 1.6 if angle >= 45 else self.SWEEP_DWELL_SEC
                 self.sweep_next_at = now + dwell
                 self.last_move = f"sweep {cmd} {angle}"
                 self.last_move_time = now
+                self.settle_until = now + (1.5 if angle >= 45 else self.MOTOR_SETTLE_SEC)
                 self.moves_count += 1
                 self._last_move_was_sweep = True
                 return cmd, angle
 
-            # Valid target found: cancel any active sweep and allow a future sweep if lost again.
-            if self.sweep_active:
-                self.sweep_active = False
-                self.sweep_plan = []
-                self.sweep_idx = 0
-            self.sweep_done_for_loss = False
+            # Valid target found: only confirmed AI cancels sweep; only sustained AI (>=3s) re-arms future sweep.
+            if confirmed_ai:
+                if self.sweep_active:
+                    self.sweep_active = False
+                    self.sweep_plan = []
+                    self.sweep_idx = 0
+                if self.ai_streak_start == 0.0:
+                    self.ai_streak_start = now
+                elif (now - self.ai_streak_start) >= self.AI_REARM_LOCK_SEC:
+                    self.sweep_done_for_loss = False
 
             self.last_seen_time = now
             self.target = {k: round(float(det[k]), 4) for k in ("x", "y", "w", "h", "cx", "cy")}
@@ -1386,6 +1430,7 @@ class BabyTrackerManager:
             self.confirm_count = 0
             self.state = "moving"
             self.last_move_time = now
+            self.settle_until = now + self.MOTOR_SETTLE_SEC
             self.last_move = f"{cmd} {angle}"
             self.moves_count += 1
             return cmd, angle
@@ -1464,14 +1509,21 @@ class BabyTrackerManager:
                     print(f"[track] {msg.get('message', '')}", flush=True)
                 elif mtype == "det":
                     move = self.process_detection(msg.get("det"), str(msg.get("source") or "none"), time.time())
-                    if move is not None:
+                    if move is None:
+                        with self.lock:
+                            sweep_done_now = self._last_sweep_completed
+                        if sweep_done_now:
+                            self._send_worker_cmd(proc, {"cmd": "reset_motion", "hold_sec": 4.0})
+                            print("[track] Sweep complete (1 pass); waiting for baby", flush=True)
+                    else:
                         with self.lock:
                             is_sweep = self._last_move_was_sweep
                             step_idx = self.sweep_idx
                             step_tot = len(self.sweep_plan)
                         mv_cmd, angle = move
-                        dwell = (1.3 if angle >= 45 else self.SWEEP_DWELL_SEC) if is_sweep else 0.0
-                        self._send_worker_cmd(proc, {"cmd": "reset_motion", "hold_sec": 2.2 if is_sweep else 1.5})
+                        dwell = (1.6 if angle >= 45 else self.SWEEP_DWELL_SEC) if is_sweep else 0.0
+                        settle = 1.5 if (is_sweep and angle >= 45) else self.MOTOR_SETTLE_SEC
+                        self._send_worker_cmd(proc, {"cmd": "reset_motion", "hold_sec": 2.4 if is_sweep else 1.8})
                         src = str(msg.get("source") or "none")
                         tag = f"sweep {step_idx}/{step_tot}" if is_sweep else f"via {src}"
                         if self.dry_run:
@@ -1486,6 +1538,7 @@ class BabyTrackerManager:
                         done_t = time.time()
                         with self.lock:
                             self.last_move_time = done_t
+                            self.settle_until = done_t + settle
                             if is_sweep and self.sweep_active:
                                 self.sweep_next_at = max(self.sweep_next_at, done_t + dwell)
         finally:
@@ -1535,6 +1588,9 @@ class BabyTrackerManager:
                 self.ema_x = None
                 self.ema_y = None
                 self.confirm_count = 0
+                self.person_streak = 0
+                self.ai_streak_start = 0.0
+                self.settle_until = 0.0
                 self.started_at = 0.0
                 self.last_seen_time = 0.0
                 self.last_known_dx = 0.0
@@ -1567,6 +1623,9 @@ class BabyTrackerManager:
             self.ema_x = None
             self.ema_y = None
             self.confirm_count = 0
+            self.person_streak = 0
+            self.ai_streak_start = 0.0
+            self.settle_until = 0.0
             self.started_at = 0.0
             self.sweep_active = False
             self.sweep_done_for_loss = False

@@ -25,7 +25,7 @@ ADULT_ZONE_TTL_SEC = 3.0
 ADULT_AGE_THRESH = 21.0
 CLOSE_FACE_HEIGHT_THRESH = 0.32
 CLOSE_FACE_AGE_THRESH = 18.0
-AI_HIJACK_GUARD_SEC = 6.0
+AI_MOTION_CONTEXT_SEC = 12.0
 AI_HIJACK_MAX_DIST = 0.35
 
 
@@ -126,7 +126,7 @@ def baby_person_rank(cand: dict,
 
 
 def is_baby_motion_contour(nx: float, ny: float, nw: float, nh: float, frac: float) -> bool:
-    if not (0.008 <= frac <= 0.20):
+    if not (0.012 <= frac <= 0.20):
         return False
     if nh > 0.40:
         return False
@@ -280,7 +280,7 @@ def main() -> int:
     if face_p.is_file() and hasattr(cv2, "FaceDetectorYN"):
         try:
             face_det = cv2.FaceDetectorYN.create(
-                str(face_p), "", (FRAME_W, FRAME_H), 0.48, 0.3, 5
+                str(face_p), "", (FRAME_W, FRAME_H), 0.52, 0.3, 5
             )
         except Exception as exc:
             emit({"type": "log", "message": f"YuNet load failed: {exc}"})
@@ -325,6 +325,7 @@ def main() -> int:
     last_ssd_time = 0.0
     prev_gray = None
     last_motion_pt: Optional[Tuple[float, float]] = None
+    motion_streak = 0
     last_ai_seen = 0.0
     last_ai_pt: Optional[Tuple[float, float]] = None
     adult_face_zones: List[Tuple[float, float, float, float, float]] = []
@@ -391,6 +392,7 @@ def main() -> int:
                         ctrl["reset_motion"] = False
                         prev_gray = None
                         last_motion_pt = None
+                        motion_streak = 0
                     allow_motion = (now >= ctrl["motion_resume_at"] and prev_gray is not None)
                     ref_x = ctrl["ema_x"]
                     ref_y = ctrl["ema_y"]
@@ -434,6 +436,7 @@ def main() -> int:
                                 cand = {
                                     "x": nx, "y": ny, "w": nw, "h": nh,
                                     "cx": nx + 0.5 * nw, "cy": ny + 0.5 * nh,
+                                    "conf": round(float(f[14]) if len(f) > 14 else 0.6, 3),
                                 }
                                 rank = baby_face_rank(cand, pred_age, ref_x, ref_y, recent)
                                 baby_face_cands.append((rank, cand))
@@ -442,6 +445,7 @@ def main() -> int:
                                 det = baby_face_cands[0][1]
                                 src = "face"
                                 last_motion_pt = None
+                                motion_streak = 0
                     except Exception:
                         pass
 
@@ -457,7 +461,7 @@ def main() -> int:
                         for i in range(dets.shape[2]):
                             cls_id = int(dets[0, 0, i, 1])
                             conf = float(dets[0, 0, i, 2])
-                            if cls_id != 15 or conf < 0.36:
+                            if cls_id != 15 or conf < 0.55:
                                 continue
                             x1 = max(0.0, min(1.0, float(dets[0, 0, i, 3])))
                             y1 = max(0.0, min(1.0, float(dets[0, 0, i, 4])))
@@ -478,6 +482,7 @@ def main() -> int:
                             cand = {
                                 "x": x1, "y": y1, "w": nw, "h": nh,
                                 "cx": x1 + 0.5 * nw, "cy": y1 + 0.42 * nh,
+                                "conf": round(conf, 3),
                             }
                             rank = baby_person_rank(cand, ref_x, ref_y, recent)
                             baby_person_cands.append((rank, cand))
@@ -486,17 +491,23 @@ def main() -> int:
                             det = baby_person_cands[0][1]
                             src = "person"
                             last_motion_pt = None
+                            motion_streak = 0
                     except Exception:
                         pass
 
-                # Layer 3: Adult-masked, baby-sized motion centroid fallback
+                # Layer 3: Adult-masked, baby-sized motion centroid fallback (only with recent AI baby context)
                 if det is None:
-                    if allow_motion and prev_gray is not None:
+                    ai_context_ok = (
+                        last_ai_pt is not None
+                        and last_ai_seen > 0
+                        and (now - last_ai_seen) <= AI_MOTION_CONTEXT_SEC
+                    )
+                    if allow_motion and prev_gray is not None and ai_context_ok:
                         try:
                             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
                             gray = cv2.GaussianBlur(gray, (5, 5), 0)
                             diff = cv2.absdiff(prev_gray, gray)
-                            _, thresh = cv2.threshold(diff, 20, 255, cv2.THRESH_BINARY)
+                            _, thresh = cv2.threshold(diff, 30, 255, cv2.THRESH_BINARY)
                             kernel = np.ones((7, 7), np.uint8)
                             thresh = cv2.dilate(thresh, kernel, iterations=2)
                             all_adult_zones = adult_person_zones + adult_face_zones
@@ -506,11 +517,6 @@ def main() -> int:
                             frame_area = float(FRAME_W * FRAME_H)
                             best_cnt = None
                             best_area = 0.0
-                            ai_guard_active = (
-                                last_ai_pt is not None
-                                and last_ai_seen > 0
-                                and (now - last_ai_seen) <= AI_HIJACK_GUARD_SEC
-                            )
                             for cnt in contours:
                                 area = cv2.contourArea(cnt)
                                 frac = area / frame_area
@@ -520,7 +526,7 @@ def main() -> int:
                                     continue
                                 cx = nx + 0.5 * nw
                                 cy = ny + 0.5 * nh
-                                if ai_guard_active and math.hypot(cx - last_ai_pt[0], cy - last_ai_pt[1]) > AI_HIJACK_MAX_DIST:
+                                if math.hypot(cx - last_ai_pt[0], cy - last_ai_pt[1]) > AI_HIJACK_MAX_DIST:
                                     continue
                                 if area > best_area:
                                     best_area = area
@@ -529,15 +535,21 @@ def main() -> int:
                                 nx, ny, nw, nh, cx, cy = best_cnt
                                 prev_pt = last_motion_pt
                                 last_motion_pt = (cx, cy)
-                                if prev_pt is not None and math.hypot(cx - prev_pt[0], cy - prev_pt[1]) <= 0.22:
-                                    det = {"x": nx, "y": ny, "w": nw, "h": nh, "cx": cx, "cy": cy}
+                                if prev_pt is not None and math.hypot(cx - prev_pt[0], cy - prev_pt[1]) <= 0.20:
+                                    motion_streak += 1
+                                else:
+                                    motion_streak = 1
+                                if motion_streak >= 3:
+                                    det = {"x": nx, "y": ny, "w": nw, "h": nh, "cx": cx, "cy": cy, "conf": 0.5}
                                     src = "motion"
                             else:
                                 last_motion_pt = None
+                                motion_streak = 0
                         except Exception:
                             pass
                     else:
                         last_motion_pt = None
+                        motion_streak = 0
 
                 if det is not None:
                     if src in ("face", "person"):
