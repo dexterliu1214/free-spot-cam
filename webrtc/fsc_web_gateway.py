@@ -1130,13 +1130,15 @@ class SpeakerAudioManager:
 class BabyTrackerManager:
     FRAME_W = 320
     FRAME_H = 180
-    DEADZONE_X = 0.18
-    DEADZONE_Y = 0.18
-    MOVE_COOLDOWN_SEC = 2.4
+    DEADZONE_X = 0.11
+    DEADZONE_Y = 0.12
+    MOVE_COOLDOWN_SEC = 1.1
     MANUAL_PAUSE_SEC = 8.0
-    TARGET_LOST_SEC = 4.0
-    CONFIRM_FRAMES = 2
-    EMA_ALPHA = 0.55
+    TARGET_LOST_SEC = 2.5
+    CONFIRM_FRAMES = 1
+    EMA_ALPHA = 0.78
+    SWEEP_TRIGGER_SEC = 5.0
+    SWEEP_DWELL_SEC = 2.0
 
     def __init__(self, base_dir: Path, rtsp_host: str, ptz: SpotCamCloudPtz, dry_run: bool = False):
         self.base_dir = base_dir
@@ -1166,6 +1168,14 @@ class BabyTrackerManager:
         self.ema_x: Optional[float] = None
         self.ema_y: Optional[float] = None
         self.confirm_count = 0
+        self.started_at = 0.0
+        self.last_known_dx = 0.0
+        self.sweep_active = False
+        self.sweep_done_for_loss = False
+        self.sweep_plan: List[Tuple[str, int]] = []
+        self.sweep_idx = 0
+        self.sweep_next_at = 0.0
+        self._last_move_was_sweep = False
         self.models_ready = self._check_models_available()
 
         self._stop_evt = threading.Event()
@@ -1200,31 +1210,53 @@ class BabyTrackerManager:
             except Exception:
                 pass
 
+    @staticmethod
+    def _build_sweep_plan(last_dx: float) -> List[Tuple[str, int]]:
+        d1 = "right" if last_dx >= 0.0 else "left"
+        d2 = "left" if d1 == "right" else "right"
+        return [
+            (d1, 30), (d1, 30), (d1, 30),
+            (d2, 45), (d2, 45),
+            (d2, 30), (d2, 30), (d2, 30),
+            (d1, 45), (d1, 45),
+        ]
+
     def _terminate_proc(self, proc: Optional[subprocess.Popen]) -> None:
-        if not proc or proc.poll() is not None:
+        if not proc:
             return
-        self._send_worker_cmd(proc, {"cmd": "stop"})
-        try:
-            proc.terminate()
-        except OSError:
-            pass
-        try:
-            proc.wait(timeout=2.0)
-        except subprocess.TimeoutExpired:
+        if proc.poll() is None:
+            self._send_worker_cmd(proc, {"cmd": "stop"})
             try:
-                proc.kill()
-                proc.wait(timeout=1.0)
-            except Exception:
+                proc.terminate()
+            except OSError:
                 pass
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+        if proc.stdin:
+            with self._stdin_lock:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
 
     def notify_manual_ptz(self) -> None:
         with self.lock:
             self.manual_pause_until = time.time() + self.MANUAL_PAUSE_SEC
             self.confirm_count = 0
+            self.sweep_active = False
+            self.sweep_plan = []
+            self.sweep_idx = 0
+            self.sweep_done_for_loss = True
             if self.enabled:
                 self.state = "paused"
             proc = self._worker_proc
-        self._send_worker_cmd(proc, {"cmd": "reset_motion"})
+        self._send_worker_cmd(proc, {"cmd": "reset_motion", "hold_sec": 1.8})
 
     def get_status(self) -> dict:
         now = time.time()
@@ -1240,6 +1272,8 @@ class BabyTrackerManager:
                 "last_move": self.last_move,
                 "last_move_ago": ago,
                 "moves_count": self.moves_count,
+                "sweep_step": self.sweep_idx if self.sweep_active else 0,
+                "sweep_total": len(self.sweep_plan) if self.sweep_active else 0,
                 "ptz_enabled": self.ptz.enabled,
                 "models_ready": models_ok,
                 "dry_run": self.dry_run,
@@ -1248,6 +1282,10 @@ class BabyTrackerManager:
 
     def process_detection(self, det: Optional[dict], source: str, now: float) -> Optional[Tuple[str, int]]:
         with self.lock:
+            self._last_move_was_sweep = False
+            if self.sweep_active and det is not None and source == "motion":
+                det = None
+
             if det is None:
                 if self.last_seen_time > 0 and (now - self.last_seen_time) > self.TARGET_LOST_SEC:
                     self.target = None
@@ -1256,18 +1294,60 @@ class BabyTrackerManager:
                     self.ema_y = None
                     self.confirm_count = 0
                 if now < self.manual_pause_until:
+                    self.sweep_active = False
+                    self.sweep_plan = []
+                    self.sweep_idx = 0
                     self.state = "paused"
-                elif self.last_move_time > 0 and (now - self.last_move_time) < self.MOVE_COOLDOWN_SEC:
-                    self.state = "cooldown"
-                else:
+                    return None
+
+                ref_t = self.last_seen_time if self.last_seen_time > 0 else self.started_at
+                if not self.sweep_active:
+                    if not self.sweep_done_for_loss and ref_t > 0 and (now - ref_t) >= self.SWEEP_TRIGGER_SEC:
+                        self.sweep_active = True
+                        self.sweep_plan = self._build_sweep_plan(self.last_known_dx)
+                        self.sweep_idx = 0
+                        self.sweep_next_at = now
+                    else:
+                        if self.last_move_time > 0 and (now - self.last_move_time) < self.MOVE_COOLDOWN_SEC:
+                            self.state = "cooldown"
+                        else:
+                            self.state = "searching"
+                        return None
+
+                self.state = "sweeping"
+                if now < self.sweep_next_at:
+                    return None
+                if self.sweep_idx >= len(self.sweep_plan):
+                    self.sweep_active = False
+                    self.sweep_done_for_loss = True
+                    self.sweep_plan = []
+                    self.sweep_idx = 0
                     self.state = "searching"
-                return None
+                    return None
+
+                cmd, angle = self.sweep_plan[self.sweep_idx]
+                self.sweep_idx += 1
+                dwell = 1.3 if angle >= 45 else self.SWEEP_DWELL_SEC
+                self.sweep_next_at = now + dwell
+                self.last_move = f"sweep {cmd} {angle}"
+                self.last_move_time = now
+                self.moves_count += 1
+                self._last_move_was_sweep = True
+                return cmd, angle
+
+            # Valid target found: cancel any active sweep and allow a future sweep if lost again.
+            if self.sweep_active:
+                self.sweep_active = False
+                self.sweep_plan = []
+                self.sweep_idx = 0
+            self.sweep_done_for_loss = False
 
             self.last_seen_time = now
             self.target = {k: round(float(det[k]), 4) for k in ("x", "y", "w", "h", "cx", "cy")}
             self.source = source
             cx = float(det["cx"])
             cy = float(det["cy"])
+            self.last_known_dx = cx - 0.5
             if self.ema_x is None or self.ema_y is None:
                 self.ema_x = cx
                 self.ema_y = cy
@@ -1298,10 +1378,10 @@ class BabyTrackerManager:
 
             if abs(dx) >= abs(dy):
                 cmd = "right" if dx > 0 else "left"
-                angle = max(2, min(12, int(round(abs(dx) * 26))))
+                angle = max(3, min(18, int(round(abs(dx) * 38))))
             else:
                 cmd = "down" if dy > 0 else "up"
-                angle = max(2, min(8, int(round(abs(dy) * 20))))
+                angle = max(2, min(12, int(round(abs(dy) * 28))))
 
             self.confirm_count = 0
             self.state = "moving"
@@ -1315,6 +1395,8 @@ class BabyTrackerManager:
             sys.executable, "-u", str(self._worker_script),
             "--rtsp", f"rtsp://{self.rtsp_host}:8554/spotcam_sd",
             "--models-dir", str(self.models_dir),
+            "--fps", "4",
+            "--ssd-interval", "1.1",
         ]
         try:
             proc = subprocess.Popen(
@@ -1361,6 +1443,7 @@ class BabyTrackerManager:
                         if self._gen != my_gen or not self.enabled:
                             break
                         self.models_ready = bool(msg.get("yunet") or msg.get("ssd"))
+                        self.started_at = time.time()
                         self.state = "searching"
                     print(
                         f"[track] Worker ready (OpenCV {msg.get('cv2', '?')}, "
@@ -1381,18 +1464,29 @@ class BabyTrackerManager:
                 elif mtype == "det":
                     move = self.process_detection(msg.get("det"), str(msg.get("source") or "none"), time.time())
                     if move is not None:
-                        self._send_worker_cmd(proc, {"cmd": "reset_motion"})
+                        with self.lock:
+                            is_sweep = self._last_move_was_sweep
+                            step_idx = self.sweep_idx
+                            step_tot = len(self.sweep_plan)
                         mv_cmd, angle = move
+                        dwell = (1.3 if angle >= 45 else self.SWEEP_DWELL_SEC) if is_sweep else 0.0
+                        self._send_worker_cmd(proc, {"cmd": "reset_motion", "hold_sec": 2.2 if is_sweep else 1.5})
                         src = str(msg.get("source") or "none")
+                        tag = f"sweep {step_idx}/{step_tot}" if is_sweep else f"via {src}"
                         if self.dry_run:
-                            print(f"[track] dry-run move {mv_cmd} {angle}deg via {src}", flush=True)
+                            print(f"[track] dry-run move {mv_cmd} {angle}deg ({tag})", flush=True)
                         else:
-                            print(f"[track] move {mv_cmd} {angle}deg via {src}", flush=True)
+                            print(f"[track] move {mv_cmd} {angle}deg ({tag})", flush=True)
                             ok, err = self.ptz.move(mv_cmd, angle)
                             if not ok:
                                 print(f"[track] PTZ move failed: {err}", flush=True)
                                 with self.lock:
                                     self.last_error = f"雲台轉動失敗: {err}"
+                        done_t = time.time()
+                        with self.lock:
+                            self.last_move_time = done_t
+                            if is_sweep and self.sweep_active:
+                                self.sweep_next_at = max(self.sweep_next_at, done_t + dwell)
         finally:
             with self.lock:
                 if self._worker_proc is proc:
@@ -1440,6 +1534,14 @@ class BabyTrackerManager:
                 self.ema_x = None
                 self.ema_y = None
                 self.confirm_count = 0
+                self.started_at = 0.0
+                self.last_seen_time = 0.0
+                self.last_known_dx = 0.0
+                self.sweep_active = False
+                self.sweep_done_for_loss = False
+                self.sweep_plan = []
+                self.sweep_idx = 0
+                self.sweep_next_at = 0.0
                 self.last_error = ""
                 t = threading.Thread(target=self._watch_worker, args=(my_gen, stop_evt), daemon=True)
                 self._thread = t
@@ -1464,6 +1566,12 @@ class BabyTrackerManager:
             self.ema_x = None
             self.ema_y = None
             self.confirm_count = 0
+            self.started_at = 0.0
+            self.sweep_active = False
+            self.sweep_done_for_loss = False
+            self.sweep_plan = []
+            self.sweep_idx = 0
+            self.sweep_next_at = 0.0
             stop_evt = self._stop_evt
             proc = self._worker_proc
             self._worker_proc = None

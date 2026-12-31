@@ -695,6 +695,7 @@ function trackStateLabel(st) {
   if (trackBusy) return '啟動中';
   if (st === 'locked') return '已鎖定';
   if (st === 'moving') return '轉動中';
+  if (st === 'sweeping') return '環視搜尋';
   if (st === 'cooldown') return '穩定中';
   if (st === 'paused') return '暫停中';
   if (st === 'tracking') return '追蹤中';
@@ -760,7 +761,7 @@ function renderTrackUI() {
 
 function scheduleTrackPoll() {
   clearTimeout(trackPollTimer);
-  const ms = trackState.enabled ? 1200 : 5000;
+  const ms = trackState.enabled ? 700 : 5000;
   trackPollTimer = setTimeout(loadTrackStatus, ms);
 }
 

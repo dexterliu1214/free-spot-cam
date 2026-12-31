@@ -66,8 +66,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="FreeSpotCam OpenCV tracker worker")
     parser.add_argument("--rtsp", default="rtsp://127.0.0.1:8554/spotcam_sd")
     parser.add_argument("--models-dir", required=True)
-    parser.add_argument("--fps", type=int, default=2)
-    parser.add_argument("--ssd-interval", type=float, default=1.8)
+    parser.add_argument("--fps", type=int, default=4)
+    parser.add_argument("--ssd-interval", type=float, default=1.1)
     args = parser.parse_args()
 
     stop_evt = threading.Event()
@@ -101,8 +101,12 @@ def main() -> int:
                     stop_evt.set()
                     return
                 if cmd == "reset_motion":
+                    try:
+                        hold_sec = max(0.5, min(10.0, float(msg.get("hold_sec", 1.5))))
+                    except Exception:
+                        hold_sec = 1.5
                     with state_lock:
-                        ctrl["motion_resume_at"] = time.time() + 2.8
+                        ctrl["motion_resume_at"] = time.time() + hold_sec
                         ctrl["reset_motion"] = True
         except Exception:
             pass
@@ -132,7 +136,7 @@ def main() -> int:
     if face_p.is_file() and hasattr(cv2, "FaceDetectorYN"):
         try:
             face_det = cv2.FaceDetectorYN.create(
-                str(face_p), "", (FRAME_W, FRAME_H), 0.55, 0.3, 5
+                str(face_p), "", (FRAME_W, FRAME_H), 0.48, 0.3, 5
             )
         except Exception as exc:
             emit({"type": "log", "message": f"YuNet load failed: {exc}"})
@@ -160,7 +164,7 @@ def main() -> int:
         with state_lock:
             ref_x = ctrl["ema_x"]
             ref_y = ctrl["ema_y"]
-            recent = ctrl["last_seen"] > 0 and (time.time() - ctrl["last_seen"]) < 4.0
+            recent = ctrl["last_seen"] > 0 and (time.time() - ctrl["last_seen"]) < 3.0
         if recent and ref_x is not None and ref_y is not None and len(cands) > 1:
             cands.sort(key=lambda item: (item[1]["cx"] - ref_x) ** 2 + (item[1]["cy"] - ref_y) ** 2)
             return cands[0][1]
@@ -283,7 +287,7 @@ def main() -> int:
                         for i in range(dets.shape[2]):
                             cls_id = int(dets[0, 0, i, 1])
                             conf = float(dets[0, 0, i, 2])
-                            if cls_id != 15 or conf < 0.42:
+                            if cls_id != 15 or conf < 0.36:
                                 continue
                             x1 = max(0.0, min(1.0, float(dets[0, 0, i, 3])))
                             y1 = max(0.0, min(1.0, float(dets[0, 0, i, 4])))
@@ -313,7 +317,7 @@ def main() -> int:
                             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
                             gray = cv2.GaussianBlur(gray, (5, 5), 0)
                             diff = cv2.absdiff(prev_gray, gray)
-                            _, thresh = cv2.threshold(diff, 24, 255, cv2.THRESH_BINARY)
+                            _, thresh = cv2.threshold(diff, 20, 255, cv2.THRESH_BINARY)
                             kernel = np.ones((7, 7), np.uint8)
                             thresh = cv2.dilate(thresh, kernel, iterations=2)
                             contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -323,7 +327,7 @@ def main() -> int:
                             for cnt in contours:
                                 area = cv2.contourArea(cnt)
                                 frac = area / frame_area
-                                if 0.012 <= frac <= 0.45 and area > best_area:
+                                if 0.008 <= frac <= 0.48 and area > best_area:
                                     best_area = area
                                     best_cnt = cnt
                             if best_cnt is not None:
@@ -332,7 +336,7 @@ def main() -> int:
                                 cx, cy = nx + 0.5 * nw, ny + 0.5 * nh
                                 prev_pt = last_motion_pt
                                 last_motion_pt = (cx, cy)
-                                if prev_pt is not None and math.hypot(cx - prev_pt[0], cy - prev_pt[1]) <= 0.15:
+                                if prev_pt is not None and math.hypot(cx - prev_pt[0], cy - prev_pt[1]) <= 0.22:
                                     det = {"x": nx, "y": ny, "w": nw, "h": nh, "cx": cx, "cy": cy}
                                     src = "motion"
                             else:
@@ -349,8 +353,8 @@ def main() -> int:
                             ctrl["ema_x"] = det["cx"]
                             ctrl["ema_y"] = det["cy"]
                         else:
-                            ctrl["ema_x"] = 0.55 * det["cx"] + 0.45 * ctrl["ema_x"]
-                            ctrl["ema_y"] = 0.55 * det["cy"] + 0.45 * ctrl["ema_y"]
+                            ctrl["ema_x"] = 0.78 * det["cx"] + 0.22 * ctrl["ema_x"]
+                            ctrl["ema_y"] = 0.78 * det["cy"] + 0.22 * ctrl["ema_y"]
 
                 emit({"type": "det", "det": det, "source": src})
 

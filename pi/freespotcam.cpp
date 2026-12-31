@@ -2741,7 +2741,7 @@ private:
             bool has_cmd = false;
             {
                 std::unique_lock<std::mutex> lock(mu_);
-                int wait_ms = enabled_poll_.load() ? 1000 : 3000;
+                int wait_ms = enabled_poll_.load() ? 600 : 3000;
                 cv_.wait_for(lock, std::chrono::milliseconds(wait_ms), [&]() {
                     return stop_flag_.load() || !queue_.empty() || first_run_;
                 });
@@ -4286,7 +4286,9 @@ int main(int argc, char** argv) {
                 if (is_live && w > 0 && h > 0) {
                     const char* trk_sfx = "";
                     if (track_state.enabled) {
-                        trk_sfx = (track_state.state == "locked") ? "  LOCK" : "  TRACK";
+                        if (track_state.state == "sweeping") trk_sfx = "  SWEEP";
+                        else if (track_state.state == "locked") trk_sfx = "  LOCK";
+                        else trk_sfx = "  TRACK";
                     }
                     if (zoom_scale > 1.01) {
                         std::snprintf(top_buf, sizeof(top_buf), "LIVE %dX%d %.1f FPS  %.1fX%s", w, h, display_fps, zoom_scale, trk_sfx);
