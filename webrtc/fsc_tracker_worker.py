@@ -22,11 +22,8 @@ FRAME_W = 320
 FRAME_H = 180
 FRAME_BYTES = FRAME_W * FRAME_H * 3
 ADULT_ZONE_TTL_SEC = 3.0
-ADULT_AGE_THRESH = 21.0
-CLOSE_FACE_HEIGHT_THRESH = 0.32
-CLOSE_FACE_AGE_THRESH = 18.0
-AI_MOTION_CONTEXT_SEC = 12.0
-AI_HIJACK_MAX_DIST = 0.35
+AI_MOTION_CONTEXT_SEC = 8.0
+AI_HIJACK_MAX_DIST = 0.30
 
 
 def emit(obj: dict) -> None:
@@ -65,15 +62,16 @@ def point_in_zones(cx: float, cy: float, zones: List[Tuple[float, float, float, 
 
 
 def is_adult_face(nx: float, ny: float, nw: float, nh: float,
-                  pred_age: Optional[float],
                   adult_person_zones: List[Tuple[float, float, float, float, float]]) -> bool:
     cx = nx + 0.5 * nw
     cy = ny + 0.5 * nh
-    if pred_age is not None and pred_age >= ADULT_AGE_THRESH:
+    # Reject faces sitting inside the upper 42% of an active standing/tall adult person box.
+    if point_in_zones(cx, cy, adult_person_zones, upper_frac=0.42):
         return True
-    if point_in_zones(cx, cy, adult_person_zones, upper_frac=0.40):
+    # Reject giant close-up faces or high-ceiling standing adult faces.
+    if nh > 0.28 or (nw * nh) > 0.055:
         return True
-    if nh > CLOSE_FACE_HEIGHT_THRESH and (pred_age is None or pred_age >= CLOSE_FACE_AGE_THRESH):
+    if cy < 0.20 and nh > 0.14:
         return True
     return False
 
@@ -84,11 +82,11 @@ def is_adult_person(x1: float, y1: float, x2: float, y2: float,
     nh = max(0.0, y2 - y1)
     area = nw * nh
     aspect = nh / max(nw, 1e-3)
-    if nh > 0.56 or area > 0.34:
+    if nh > 0.48 or area > 0.25:
         return True
-    if aspect > 1.75 and nh > 0.36:
+    if aspect > 1.80 and nh > 0.34:
         return True
-    if y1 < 0.08 and nh > 0.42:
+    if y1 < 0.08 and nh > 0.38:
         return True
     upper_y2 = y1 + nh * 0.45
     for fx1, fy1, fx2, fy2, _ in adult_face_zones:
@@ -99,26 +97,19 @@ def is_adult_person(x1: float, y1: float, x2: float, y2: float,
     return False
 
 
-def baby_face_rank(cand: dict, pred_age: Optional[float],
-                   ref_x: Optional[float], ref_y: Optional[float], recent: bool) -> float:
-    # Lower is better: prefer younger age, lower vertical position, smaller face, and proximity to baby lock.
-    score = 0.0
-    if pred_age is not None:
-        score += (pred_age / 25.0) * 1.4
-    else:
-        score += 0.55
-    score += (1.0 - cand["cy"]) * 0.65
-    score += min(1.0, (cand["w"] * cand["h"]) / 0.12) * 0.50
+def baby_face_rank(cand: dict, ref_x: Optional[float], ref_y: Optional[float], recent: bool) -> float:
+    # Lower is better: prefer smaller face area, lower vertical position, and proximity to baby lock.
+    score = min(1.0, (cand["w"] * cand["h"]) / 0.06) * 0.85
+    score += (1.0 - cand["cy"]) * 0.70
     if recent and ref_x is not None and ref_y is not None:
         score += math.hypot(cand["cx"] - ref_x, cand["cy"] - ref_y) * 1.15
     return score
 
 
-def baby_person_rank(cand: dict,
-                     ref_x: Optional[float], ref_y: Optional[float], recent: bool) -> float:
+def baby_person_rank(cand: dict, ref_x: Optional[float], ref_y: Optional[float], recent: bool) -> float:
     # Lower is better: prefer proximity to recent baby lock, else smaller/lower/compact silhouettes.
     aspect = cand["h"] / max(cand["w"], 1e-3)
-    aspect_pen = abs(aspect - 1.05) * 0.25
+    aspect_pen = abs(aspect - 1.15) * 0.25
     score = (1.0 - cand["cy"]) * 0.70 + cand["h"] * 0.85 + aspect_pen
     if recent and ref_x is not None and ref_y is not None:
         score += math.hypot(cand["cx"] - ref_x, cand["cy"] - ref_y) * 1.50
@@ -126,7 +117,7 @@ def baby_person_rank(cand: dict,
 
 
 def is_baby_motion_contour(nx: float, ny: float, nw: float, nh: float, frac: float) -> bool:
-    if not (0.012 <= frac <= 0.20):
+    if not (0.015 <= frac <= 0.18):
         return False
     if nh > 0.40:
         return False
@@ -147,33 +138,6 @@ def mask_adult_zones(thresh, zones: List[Tuple[float, float, float, float, float
         py2 = min(h, int(y2 * h))
         if px2 > px1 and py2 > py1:
             thresh[py1:py2, px1:px2] = 0
-
-
-def estimate_face_age(cv2, age_net, frame, fx: float, fy: float, fw: float, fh: float) -> Optional[float]:
-    if age_net is None:
-        return None
-    h, w = frame.shape[:2]
-    pad_x = fw * 0.25
-    pad_y = fh * 0.25
-    x1 = max(0, int(fx - pad_x))
-    y1 = max(0, int(fy - pad_y))
-    x2 = min(w, int(fx + fw + pad_x))
-    y2 = min(h, int(fy + fh + pad_y))
-    if (x2 - x1) < 12 or (y2 - y1) < 12:
-        return None
-    try:
-        crop = frame[y1:y2, x1:x2]
-        blob = cv2.dnn.blobFromImage(crop, 1.0, (96, 96), (0, 0, 0), swapRB=True)
-        age_net.setInput(blob)
-        out = age_net.forward().reshape(-1)
-        if out.size < 3:
-            return None
-        age = float(out[2]) * 100.0
-        if not math.isfinite(age) or age < 0.0 or age > 120.0:
-            return None
-        return age
-    except Exception:
-        return None
 
 
 def read_exact(stream, nbytes: int, stop_evt: threading.Event) -> Optional[bytes]:
@@ -274,7 +238,6 @@ def main() -> int:
     face_p = models_dir / "face_detection_yunet_2023mar.onnx"
     proto_p = models_dir / "MobileNetSSD_deploy.prototxt"
     caffe_p = models_dir / "MobileNetSSD_deploy.caffemodel"
-    age_p = models_dir / "genderage.onnx"
 
     face_det = None
     if face_p.is_file() and hasattr(cv2, "FaceDetectorYN"):
@@ -292,19 +255,11 @@ def main() -> int:
         except Exception as exc:
             emit({"type": "log", "message": f"MobileNet-SSD load failed: {exc}"})
 
-    age_net = None
-    if age_p.is_file():
-        try:
-            age_net = cv2.dnn.readNetFromONNX(str(age_p))
-        except Exception as exc:
-            emit({"type": "log", "message": f"genderage.onnx load failed: {exc}"})
-
     emit({
         "type": "ready",
         "cv2": cv2.__version__,
         "yunet": bool(face_det),
         "ssd": bool(person_net),
-        "age": bool(age_net),
     })
 
     if stop_evt.is_set():
@@ -398,60 +353,12 @@ def main() -> int:
                     ref_y = ctrl["ema_y"]
                     recent = ctrl["last_seen"] > 0 and (now - ctrl["last_seen"]) < 3.0
 
-                det: Optional[dict] = None
-                src = "none"
-                rejected_adult_face = False
+                person_det: Optional[dict] = None
+                face_det_cand: Optional[dict] = None
 
-                # Layer 1: YuNet face detector + genderage.onnx baby filter
-                if face_det is not None:
-                    try:
-                        face_det.setInputSize((FRAME_W, FRAME_H))
-                        _, faces = face_det.detect(frame)
-                        if faces is not None and len(faces) > 0:
-                            baby_face_cands: List[Tuple[float, dict]] = []
-                            for f in faces:
-                                fx, fy, fw, fh = float(f[0]), float(f[1]), float(f[2]), float(f[3])
-                                nx = max(0.0, min(1.0, fx / FRAME_W))
-                                ny = max(0.0, min(1.0, fy / FRAME_H))
-                                nw = max(0.0, min(1.0 - nx, fw / FRAME_W))
-                                nh = max(0.0, min(1.0 - ny, fh / FRAME_H))
-                                if nw * nh < 0.002:
-                                    continue
-                                pred_age = estimate_face_age(cv2, age_net, frame, fx, fy, fw, fh)
-                                if is_adult_face(nx, ny, nw, nh, pred_age, adult_person_zones):
-                                    rejected_adult_face = True
-                                    # Record raw adult face region and expanded head+body exclusion zone.
-                                    add_zone(adult_face_zones, nx, ny, nx + nw, ny + nh, now + ADULT_ZONE_TTL_SEC)
-                                    add_zone(
-                                        adult_person_zones,
-                                        nx - nw, ny - 0.3 * nh,
-                                        nx + 2.0 * nw, min(1.0, ny + 4.5 * nh),
-                                        now + ADULT_ZONE_TTL_SEC,
-                                    )
-                                    if (now - last_adult_face_log) >= 5.0:
-                                        last_adult_face_log = now
-                                        age_s = f"{pred_age:.1f}" if pred_age is not None else "n/a"
-                                        emit({"type": "log", "message": f"ignored adult face (age={age_s})"})
-                                    continue
-                                cand = {
-                                    "x": nx, "y": ny, "w": nw, "h": nh,
-                                    "cx": nx + 0.5 * nw, "cy": ny + 0.5 * nh,
-                                    "conf": round(float(f[14]) if len(f) > 14 else 0.6, 3),
-                                }
-                                rank = baby_face_rank(cand, pred_age, ref_x, ref_y, recent)
-                                baby_face_cands.append((rank, cand))
-                            if baby_face_cands:
-                                baby_face_cands.sort(key=lambda item: item[0])
-                                det = baby_face_cands[0][1]
-                                src = "face"
-                                last_motion_pt = None
-                                motion_streak = 0
-                    except Exception:
-                        pass
-
-                # Layer 2: MobileNet-SSD person detector (also refreshed when adult face was rejected)
-                need_ssd = (det is None or rejected_adult_face)
-                if need_ssd and person_net is not None and (now - last_ssd_time) >= ssd_interval:
+                # Step 1: Always refresh MobileNet-SSD on its interval FIRST so tall/standing adult bodies
+                # populate adult_person_zones before faces are evaluated.
+                if person_net is not None and (now - last_ssd_time) >= ssd_interval:
                     last_ssd_time = now
                     try:
                         blob = cv2.dnn.blobFromImage(frame, 0.007843, (300, 300), 127.5)
@@ -486,16 +393,66 @@ def main() -> int:
                             }
                             rank = baby_person_rank(cand, ref_x, ref_y, recent)
                             baby_person_cands.append((rank, cand))
-                        if det is None and baby_person_cands:
+                        if baby_person_cands:
                             baby_person_cands.sort(key=lambda item: item[0])
-                            det = baby_person_cands[0][1]
-                            src = "person"
-                            last_motion_pt = None
-                            motion_streak = 0
+                            person_det = baby_person_cands[0][1]
                     except Exception:
                         pass
 
-                # Layer 3: Adult-masked, baby-sized motion centroid fallback (only with recent AI baby context)
+                # Step 2: Run YuNet face detector and filter against active adult_person_zones + physical scale.
+                if face_det is not None:
+                    try:
+                        face_det.setInputSize((FRAME_W, FRAME_H))
+                        _, faces = face_det.detect(frame)
+                        if faces is not None and len(faces) > 0:
+                            baby_face_cands: List[Tuple[float, dict]] = []
+                            for f in faces:
+                                fx, fy, fw, fh = float(f[0]), float(f[1]), float(f[2]), float(f[3])
+                                nx = max(0.0, min(1.0, fx / FRAME_W))
+                                ny = max(0.0, min(1.0, fy / FRAME_H))
+                                nw = max(0.0, min(1.0 - nx, fw / FRAME_W))
+                                nh = max(0.0, min(1.0 - ny, fh / FRAME_H))
+                                if nw * nh < 0.002:
+                                    continue
+                                if is_adult_face(nx, ny, nw, nh, adult_person_zones):
+                                    add_zone(adult_face_zones, nx, ny, nx + nw, ny + nh, now + ADULT_ZONE_TTL_SEC)
+                                    add_zone(
+                                        adult_person_zones,
+                                        nx - nw, ny - 0.3 * nh,
+                                        nx + 2.0 * nw, min(1.0, ny + 4.5 * nh),
+                                        now + ADULT_ZONE_TTL_SEC,
+                                    )
+                                    if (now - last_adult_face_log) >= 5.0:
+                                        last_adult_face_log = now
+                                        emit({"type": "log", "message": f"ignored adult face (h={nh:.2f}, y={ny:.2f})"})
+                                    continue
+                                cand = {
+                                    "x": nx, "y": ny, "w": nw, "h": nh,
+                                    "cx": nx + 0.5 * nw, "cy": ny + 0.5 * nh,
+                                    "conf": round(float(f[14]) if len(f) > 14 else 0.6, 3),
+                                }
+                                rank = baby_face_rank(cand, ref_x, ref_y, recent)
+                                baby_face_cands.append((rank, cand))
+                            if baby_face_cands:
+                                baby_face_cands.sort(key=lambda item: item[0])
+                                face_det_cand = baby_face_cands[0][1]
+                    except Exception:
+                        pass
+
+                det: Optional[dict] = None
+                src = "none"
+                if face_det_cand is not None:
+                    det = face_det_cand
+                    src = "face"
+                    last_motion_pt = None
+                    motion_streak = 0
+                elif person_det is not None:
+                    det = person_det
+                    src = "person"
+                    last_motion_pt = None
+                    motion_streak = 0
+
+                # Step 3: Strict adult-masked motion fallback (only with recent AI baby context).
                 if det is None:
                     ai_context_ok = (
                         last_ai_pt is not None
@@ -507,7 +464,7 @@ def main() -> int:
                             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
                             gray = cv2.GaussianBlur(gray, (5, 5), 0)
                             diff = cv2.absdiff(prev_gray, gray)
-                            _, thresh = cv2.threshold(diff, 30, 255, cv2.THRESH_BINARY)
+                            _, thresh = cv2.threshold(diff, 35, 255, cv2.THRESH_BINARY)
                             kernel = np.ones((7, 7), np.uint8)
                             thresh = cv2.dilate(thresh, kernel, iterations=2)
                             all_adult_zones = adult_person_zones + adult_face_zones
@@ -535,7 +492,7 @@ def main() -> int:
                                 nx, ny, nw, nh, cx, cy = best_cnt
                                 prev_pt = last_motion_pt
                                 last_motion_pt = (cx, cy)
-                                if prev_pt is not None and math.hypot(cx - prev_pt[0], cy - prev_pt[1]) <= 0.20:
+                                if prev_pt is not None and math.hypot(cx - prev_pt[0], cy - prev_pt[1]) <= 0.18:
                                     motion_streak += 1
                                 else:
                                     motion_streak = 1

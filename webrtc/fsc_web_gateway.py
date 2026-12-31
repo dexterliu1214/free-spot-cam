@@ -1138,9 +1138,11 @@ class BabyTrackerManager:
     TARGET_LOST_SEC = 2.5
     CONFIRM_FRAMES = 1
     EMA_ALPHA = 0.78
-    SWEEP_TRIGGER_SEC = 5.0
+    SWEEP_TRIGGER_SEC = 6.0
+    SWEEP_COOLDOWN_SEC = 90.0
+    SWEEP_EDGE_DX = 0.24
     SWEEP_DWELL_SEC = 2.4
-    AI_REARM_LOCK_SEC = 3.0
+    AI_REARM_LOCK_SEC = 5.0
 
     def __init__(self, base_dir: Path, rtsp_host: str, ptz: SpotCamCloudPtz, dry_run: bool = False):
         self.base_dir = base_dir
@@ -1177,6 +1179,8 @@ class BabyTrackerManager:
         self.last_known_dx = 0.0
         self.sweep_active = False
         self.sweep_done_for_loss = False
+        self.last_sweep_at = 0.0
+        self.ever_seen_baby = False
         self.sweep_plan: List[Tuple[str, int]] = []
         self.sweep_idx = 0
         self.sweep_next_at = 0.0
@@ -1340,8 +1344,13 @@ class BabyTrackerManager:
 
                 ref_t = self.last_seen_time if self.last_seen_time > 0 else self.started_at
                 if not self.sweep_active:
-                    if not self.sweep_done_for_loss and ref_t > 0 and (now - ref_t) >= self.SWEEP_TRIGGER_SEC:
+                    cooldown_ok = (self.last_sweep_at == 0.0 or (now - self.last_sweep_at) >= self.SWEEP_COOLDOWN_SEC)
+                    edge_ok = ((not self.ever_seen_baby) or abs(self.last_known_dx) >= self.SWEEP_EDGE_DX)
+                    if not self.sweep_done_for_loss and cooldown_ok and edge_ok and ref_t > 0 and (now - ref_t) >= self.SWEEP_TRIGGER_SEC:
                         self.sweep_active = True
+                        # Mark done & record cooldown IMMEDIATELY so interrupting a sweep never restarts 1/10!
+                        self.sweep_done_for_loss = True
+                        self.last_sweep_at = now
                         self.sweep_plan = self._build_sweep_plan(self.last_known_dx)
                         self.sweep_idx = 0
                         self.sweep_next_at = now
@@ -1375,8 +1384,9 @@ class BabyTrackerManager:
                 self._last_move_was_sweep = True
                 return cmd, angle
 
-            # Valid target found: only confirmed AI cancels sweep; only sustained AI (>=3s) re-arms future sweep.
+            # Valid target found: only confirmed AI cancels sweep; only sustained AI (>=5s) re-arms future sweep.
             if confirmed_ai:
+                self.ever_seen_baby = True
                 if self.sweep_active:
                     self.sweep_active = False
                     self.sweep_plan = []
@@ -1492,8 +1502,7 @@ class BabyTrackerManager:
                         self.state = "searching"
                     print(
                         f"[track] Worker ready (OpenCV {msg.get('cv2', '?')}, "
-                        f"yunet={bool(msg.get('yunet'))}, ssd={bool(msg.get('ssd'))}, "
-                        f"age={bool(msg.get('age'))})",
+                        f"yunet={bool(msg.get('yunet'))}, ssd={bool(msg.get('ssd'))})",
                         flush=True,
                     )
                 elif mtype == "error":
@@ -1596,6 +1605,8 @@ class BabyTrackerManager:
                 self.last_known_dx = 0.0
                 self.sweep_active = False
                 self.sweep_done_for_loss = False
+                self.last_sweep_at = 0.0
+                self.ever_seen_baby = False
                 self.sweep_plan = []
                 self.sweep_idx = 0
                 self.sweep_next_at = 0.0
@@ -1629,6 +1640,8 @@ class BabyTrackerManager:
             self.started_at = 0.0
             self.sweep_active = False
             self.sweep_done_for_loss = False
+            self.last_sweep_at = 0.0
+            self.ever_seen_baby = False
             self.sweep_plan = []
             self.sweep_idx = 0
             self.sweep_next_at = 0.0
