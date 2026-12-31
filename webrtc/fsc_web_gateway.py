@@ -1131,7 +1131,7 @@ class BabyTrackerManager:
     FRAME_W = 320
     FRAME_H = 180
     DEADZONE_X = 0.11
-    DEADZONE_Y = 0.12
+    DEADZONE_Y = 0.15
     MOVE_COOLDOWN_SEC = 1.1
     MOTOR_SETTLE_SEC = 1.2
     MANUAL_PAUSE_SEC = 8.0
@@ -1292,6 +1292,8 @@ class BabyTrackerManager:
 
     def process_detection(self, det: Optional[dict], source: str, now: float) -> Optional[Tuple[str, int]]:
         with self.lock:
+            if self.started_at == 0.0:
+                self.started_at = now
             self._last_move_was_sweep = False
             self._last_sweep_completed = False
 
@@ -1498,7 +1500,6 @@ class BabyTrackerManager:
                         if self._gen != my_gen or not self.enabled:
                             break
                         self.models_ready = bool(msg.get("yunet") or msg.get("ssd"))
-                        self.started_at = time.time()
                         self.state = "searching"
                     print(
                         f"[track] Worker ready (OpenCV {msg.get('cv2', '?')}, "
