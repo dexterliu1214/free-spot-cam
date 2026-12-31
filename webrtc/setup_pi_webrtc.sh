@@ -83,6 +83,33 @@ download_model "MobileNetSSD_deploy.prototxt" \
   "https://raw.githubusercontent.com/chuanqi305/MobileNet-SSD/master/deploy.prototxt"
 download_model "MobileNetSSD_deploy.caffemodel" \
   "https://github.com/chuanqi305/MobileNet-SSD/raw/master/mobilenet_iter_73000.caffemodel"
+if [[ ! -s "$MODELS_DIR/genderage.onnx" ]]; then
+  echo "  Downloading InsightFace genderage.onnx (from buffalo_s.zip)..."
+  TMP_ZIP="$MODELS_DIR/.buffalo_s.zip.tmp"
+  if curl -fSL --connect-timeout 15 --max-time 180 \
+    "https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_s.zip" \
+    -o "$TMP_ZIP"; then
+    python3 - "$TMP_ZIP" "$MODELS_DIR/genderage.onnx" <<'PY' || echo "  WARN: Failed extracting genderage.onnx." >&2
+import os, sys, zipfile
+zip_path, out_path = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(zip_path, "r") as zf:
+    match = [n for n in zf.namelist() if n.endswith("genderage.onnx")]
+    if not match:
+        raise FileNotFoundError("genderage.onnx not found in zip")
+    tmp_out = out_path + ".tmp"
+    with zf.open(match[0]) as src, open(tmp_out, "wb") as dst:
+        dst.write(src.read())
+    os.replace(tmp_out, out_path)
+print("  Extracted:", out_path)
+PY
+    rm -f "$TMP_ZIP"
+  else
+    rm -f "$TMP_ZIP"
+    echo "  WARN: Failed to download buffalo_s.zip (anti-adult age filter unavailable)." >&2
+  fi
+else
+  echo "  Model already present: genderage.onnx"
+fi
 
 echo "[6/6] Auth mode: Pi touchscreen approval whitelist (webrtc/approved_devices.json)."
 echo "OK: Setup complete."

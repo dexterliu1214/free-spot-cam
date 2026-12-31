@@ -1447,7 +1447,8 @@ class BabyTrackerManager:
                         self.state = "searching"
                     print(
                         f"[track] Worker ready (OpenCV {msg.get('cv2', '?')}, "
-                        f"yunet={bool(msg.get('yunet'))}, ssd={bool(msg.get('ssd'))})",
+                        f"yunet={bool(msg.get('yunet'))}, ssd={bool(msg.get('ssd'))}, "
+                        f"age={bool(msg.get('age'))})",
                         flush=True,
                     )
                 elif mtype == "error":
